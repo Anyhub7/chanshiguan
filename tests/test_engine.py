@@ -359,31 +359,70 @@ class EngineScenarioTest(unittest.TestCase):
         term.assert_called_once()
         self.assertEqual(term.call_args.args[0], 1001)
 
-    def test_member_with_visible_window_is_not_cleaned(self):
-        """残留进程若正开着窗口（用户在用），一律不清理。"""
+    def test_directory_member_with_visible_window_is_not_cleaned(self):
+        """同目录依据的成员若开着窗口（可能是别的程序），一律不清理。"""
         visible: set[int] = set()
         engine = Engine(self.cfg, self.store, window_provider=lambda: visible)
         app = make(1000, 500, "fake_app.exe", r"E:\Apps\Foo\fake_app.exe", 100.0)
-        child = make(1001, 1000, "fake_child.exe", r"E:\Apps\Foo\fake_child.exe", 100.5)
+        orphan = make(
+            1100, 9999, "fake_orphan.exe", r"E:\Apps\Foo\sub\fake_orphan.exe", 100.2
+        )
 
-        visible.add(1000)  # 主程序先有窗口，才会建组
+        visible.add(1000)  # 主程序有窗口才建组
         with mock.patch(
-            "chanshiguan.engine.iter_processes", return_value=[CMD, app, child]
+            "chanshiguan.engine.iter_processes", return_value=[CMD, app, orphan]
         ):
             engine.scan_once(now=100.0)
 
-        visible.add(1001)  # 子进程有自己的窗口，用户正开着
-        with mock.patch("chanshiguan.engine.iter_processes", return_value=[CMD, child]):
+        visible.add(1100)  # 同目录孤儿进程也有自己的窗口
+        with mock.patch(
+            "chanshiguan.engine.iter_processes", return_value=[CMD, orphan]
+        ):
             engine.scan_once(now=101.0)
         with mock.patch("chanshiguan.engine.terminate_process") as term:
             with mock.patch(
-                "chanshiguan.engine.iter_processes", return_value=[CMD, child]
+                "chanshiguan.engine.iter_processes", return_value=[CMD, orphan]
             ):
                 engine.scan_once(now=103.0)
 
         term.assert_not_called()
         skips = self.events("cleanup_skip")
         self.assertTrue(any(row["result"] == "has_window" for row in skips))
+
+    def test_tree_member_with_visible_window_is_still_cleaned(self):
+        """父子依据的成员是本应用的附属进程，带窗口也要随主进程清理。
+
+        真实案例：同花顺的 hexinhelper.exe 有自己的辅助窗口，主程序退出后
+        它必须被清理，不能因为"有窗口"被当成用户独立打开的程序放走。
+        """
+        visible: set[int] = set()
+        engine = Engine(self.cfg, self.store, window_provider=lambda: visible)
+        app = make(1000, 500, "hexin.exe", r"E:\Apps\Foo\hexin.exe", 100.0)
+        helper = make(
+            1001, 1000, "hexinhelper.exe", r"E:\Apps\Foo\hexinhelper.exe", 100.5
+        )
+
+        visible.add(1000)
+        with mock.patch(
+            "chanshiguan.engine.iter_processes", return_value=[CMD, app, helper]
+        ):
+            engine.scan_once(now=100.0)
+
+        visible.add(1001)  # 辅助进程有自己的窗口
+        with mock.patch(
+            "chanshiguan.engine.iter_processes", return_value=[CMD, helper]
+        ):
+            engine.scan_once(now=101.0)
+        with mock.patch(
+            "chanshiguan.engine.terminate_process", return_value="graceful"
+        ) as term:
+            with mock.patch(
+                "chanshiguan.engine.iter_processes", return_value=[CMD, helper]
+            ):
+                engine.scan_once(now=103.0)
+
+        term.assert_called_once()
+        self.assertEqual(term.call_args.args[0], 1001)
 
     def test_bare_interpreter_root_disables_directory_origin(self):
         """`python -m xxx` 这类入口是解释器安装目录，不能按目录收拢。"""

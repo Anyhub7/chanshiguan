@@ -59,6 +59,11 @@ def relaunch_as_admin(extra_args: list[str] | None = None) -> bool:
 # ---------------------------------------------------------------- 单实例
 
 SINGLETON_MUTEX_NAME = "Local\\ChanshiGuan.Singleton"
+# 验收/联调时可用环境变量挂一个隔离标签，避免与用户正在运行的正式实例抢互斥量。
+# 正式使用时不设该变量，全局仍只有一个实例。
+_INSTANCE_TAG = os.environ.get("CHANSHIGUAN_INSTANCE_TAG", "").strip()
+if _INSTANCE_TAG:
+    SINGLETON_MUTEX_NAME = f"{SINGLETON_MUTEX_NAME}.{_INSTANCE_TAG}"
 WINDOW_TITLE = "铲屎官 · 进程监护"
 
 _singleton_handle: int | None = None

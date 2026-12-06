@@ -56,6 +56,8 @@ def child_env() -> dict[str, str]:
     env = os.environ.copy()
     env["PYTHONPATH"] = str(PROJECT / ".venv" / "Lib" / "site-packages")
     env["PYTHONIOENCODING"] = "utf-8"
+    # 与用户正在运行的正式实例隔离互斥量，验收进程不会被"已有实例"挡回。
+    env["CHANSHIGUAN_INSTANCE_TAG"] = f"acceptance-{os.getpid()}"
     return env
 
 
@@ -972,6 +974,95 @@ def scenario_same_instance() -> None:
         stop_agent(agent)
 
 
+def scenario_windowed_child() -> None:
+    """S18：带真实窗口的附属子进程，主进程退出后仍要被清理。
+
+    真实案例：同花顺主程序退出后，hexinhelper.exe 有自己的辅助窗口，
+    早期逻辑会把它当成"用户正在使用"而跳过清理。
+    """
+    data = prepare("s18")
+    cfg = write_config(data, only_interactive_apps=True)
+    agent = start_agent(data, cfg)
+    app = None
+    child_pid = 0
+    try:
+        wait_for(lambda: bool(events(data, "agent_start")), 15)
+        record_file = data / "window_app.json"
+        app = start_script(
+            FIXTURES / "appA" / "fake_window_app.py", "--record", str(record_file)
+        )
+        info = wait_json(record_file)
+        main_pid = info["main"]
+        child_pid = info["child"]
+
+        grouped = wait_for(lambda: bool(events(data, "group_created", main_pid)), 20)
+        joined = wait_for(
+            lambda: bool(events(data, "member_joined", child_pid)), 20
+        )
+
+        app.terminate()
+        app.wait(timeout=10)
+        cleaned = wait_for(lambda: not alive(child_pid), 20)
+        results = [e for e in events(data, "cleanup_result") if e["pid"] == child_pid]
+        record(
+            "AC-24 附属窗口进程清理",
+            "父子依据的附属进程即使拥有可见窗口，主进程退出后也会被清理",
+            grouped and joined and cleaned and bool(results),
+            f"主进程 {main_pid} 建组={grouped}，子进程 {child_pid} 入组={joined}、"
+            f"已清理={cleaned}、结果={[r['result'] for r in results]}",
+        )
+    finally:
+        kill_tree(app)
+        if child_pid:
+            kill_pid(child_pid)
+        stop_agent(agent)
+
+
+def scenario_data_dir() -> None:
+    """S19：打包运行后数据目录落在 exe 同级，并迁移旧的 _internal\\data。"""
+    src = PROJECT / "dist" / "铲屎官"
+    exe_src = src / "铲屎官.exe"
+    if not exe_src.exists():
+        record(
+            "AC-25 数据目录位置",
+            "打包后数据库与日志位于 exe 同级 data 目录",
+            False,
+            f"未找到打包产物：{exe_src}",
+            status="受限",
+        )
+        return
+    data = prepare("s19")
+    app = data / "app"
+    shutil.copytree(src, app, dirs_exist_ok=True)
+    exe = app / "铲屎官.exe"
+    fresh = app / "data"
+    if fresh.exists():
+        shutil.rmtree(fresh, ignore_errors=True)  # 模拟升级前从未运行过新版本
+    legacy = app / "_internal" / "data"
+    legacy.mkdir(parents=True, exist_ok=True)
+    (legacy / "keep.txt").write_text("legacy", encoding="utf-8")
+
+    result = subprocess.run(
+        [str(exe), "--gui-self-test", "--allow-non-admin"],
+        cwd=str(app),
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=180,
+    )
+    target = app / "data"
+    migrated = (target / "keep.txt").exists()
+    legacy_gone = not legacy.exists()
+    record(
+        "AC-25 数据目录位置",
+        "打包后数据库与日志位于 exe 同级 data 目录，旧 _internal\\data 自动迁移",
+        result.returncode == 0 and target.is_dir() and migrated and legacy_gone,
+        f"退出码={result.returncode}，data 存在={target.is_dir()}，"
+        f"旧数据已迁移={migrated}，_internal\\data 已移除={legacy_gone}",
+    )
+
+
 def scenario_script_encoding() -> None:
     """S17：分发脚本编码自检。
 
@@ -1159,6 +1250,8 @@ def main() -> int:
         ("S15 开机自启", scenario_autostart),
         ("S16 同类实例免牵连", scenario_same_instance),
         ("S17 分发脚本编码", scenario_script_encoding),
+        ("S18 附属窗口进程清理", scenario_windowed_child),
+        ("S19 数据目录位置", scenario_data_dir),
     ]
     for title, func in scenarios:
         print(f"\n--- {title} ---")

@@ -11,16 +11,13 @@ from .config import Config
 from .diagnostics import collect, format_report
 from .engine import Engine
 from .panel import Panel, make_event_printer
+from .paths import DEFAULT_DATA_DIR
 from .store import EventStore
 from .winutil import (
     acquire_single_instance,
     current_user,
     focus_existing_window,
     is_admin,
-)
-
-DEFAULT_DATA_DIR = os.path.join(
-    os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "data"
 )
 
 BANNER = """铲屎官 v{version}

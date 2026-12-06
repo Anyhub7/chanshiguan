@@ -23,6 +23,7 @@ from .branding import png_bytes
 from .config import Config
 from .engine import Engine
 from .humanize import LEVELS, LogTranslator
+from .paths import DEFAULT_DATA_DIR
 from .store import EventStore
 from .winutil import (
     acquire_single_instance,
@@ -45,10 +46,6 @@ WARN = "#fbbf24"
 ERROR = "#f87171"
 
 FAMILY = "Microsoft YaHei UI"
-
-DEFAULT_DATA_DIR = os.path.join(
-    os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "data"
-)
 
 STATUS_TEXT = {"active": "监护中", "pending_cleanup": "待清理", "closed": "已归档"}
 

@@ -728,8 +728,15 @@ class Engine:
                 )
                 self._forget(member.pid)
                 continue
-            if visible is not None and member.pid in visible:
-                # 有可见窗口，说明用户正开着它，绝不能替用户关掉
+            if (
+                member.basis == "dir"
+                and visible is not None
+                and member.pid in visible
+            ):
+                # 仅对"目录同源"成员做窗口保护：同目录可能混着别的程序，
+                # 有窗口就说明用户可能正开着它。
+                # 父子进程（tree）与手动规则（rule）是本应用的明确附属，
+                # 即使它有自己的窗口（如同花顺的 hexinhelper.exe）也应随主进程清理。
                 self.log(
                     "cleanup_skip",
                     gid=group.gid,
