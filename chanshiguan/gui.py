@@ -87,7 +87,9 @@ class Dashboard:
         self.degraded = degraded
 
         self.store = EventStore(
-            os.path.join(data_dir, "chanshiguan.db"), cfg.log_retention_days
+            os.path.join(data_dir, "chanshiguan.db"),
+            cfg.log_retention_days,
+            cfg.max_log_mb * 1024 * 1024,
         )
         self.events: queue.Queue[dict[str, Any]] = queue.Queue()
         self.translator = LogTranslator()
@@ -461,7 +463,8 @@ class Dashboard:
         self.log_text.delete("1.0", "end")
         self.log_text.tag_configure("hint", foreground="#5b6472", spacing1=12)
         shown = 0
-        for clock, text, level, category in self.records:
+        # 最新的显示在最上方
+        for clock, text, level, category in reversed(self.records):
             if not self._match_filter(level, category):
                 continue
             self.log_text.insert("end", f"{clock}  ", "time")
@@ -476,7 +479,7 @@ class Dashboard:
             )
             self._has_placeholder = True
         self.log_text.configure(state="disabled")
-        self.log_text.see("end")
+        self.log_text.see("1.0")
 
     def _append_log(self, text: str, level: str, category: str = "general") -> None:
         clock = time.strftime("%H:%M:%S")
@@ -492,10 +495,14 @@ class Dashboard:
         if self._has_placeholder:
             self.log_text.delete("1.0", "end")
             self._has_placeholder = False
-        self.log_text.insert("end", f"{clock}  ", "time")
-        self.log_text.insert("end", f"{text}\n", level)
+        at_top = self.log_text.yview()[0] <= 0.02
+        # 新记录插到最上方：先留换行，再插正文，最后插时间，保证标签各自生效
+        self.log_text.insert("1.0", "\n")
+        self.log_text.insert("1.0", text, level)
+        self.log_text.insert("1.0", f"{clock}  ", "time")
         self.log_text.configure(state="disabled")
-        self.log_text.see("end")
+        if at_top:
+            self.log_text.see("1.0")
 
     def clear_log(self) -> None:
         self.records.clear()
@@ -693,6 +700,36 @@ class Dashboard:
         for exclusion in self.cfg.app_exclusions:
             self._hint(f"{exclusion.app or '*'} → {exclusion.process or '*'}")
 
+        self._section("资源与日志")
+        self._hint(
+            "空闲回收：界面收进托盘后，每隔设定的秒数把工作集交还系统一次，"
+            "任务管理器里的内存会从四十几 MB 降到个位数；再打开界面只是按需换页，"
+            "感觉不到。填 0 表示不回收，始终保持热态。"
+        )
+        self.trim_var = tk.StringVar(value=str(self.cfg.idle_trim_seconds))
+        self.maxlog_var = tk.StringVar(value=str(self.cfg.max_log_mb))
+        settings = tk.Frame(self.config_inner, bg=CARD2)
+        settings.pack(fill="x", pady=(8, 4), ipady=8)
+        self._field(
+            settings,
+            "空闲回收",
+            self.trim_var,
+            "秒；默认 600，0 表示关闭（关闭后内存常驻约 46 MB）",
+        )
+        self._field(
+            settings,
+            "日志上限",
+            self.maxlog_var,
+            "MB；超出后按最旧优先清理并压缩，0 表示不限制",
+        )
+        row = tk.Frame(settings, bg=CARD2)
+        row.pack(fill="x", padx=14, pady=(8, 2))
+        self._button(row, "保存设置", self._apply_settings, accent=True).pack(side="left")
+        self._hint(
+            f"当前日志库 {self._log_size_text()}，保留 {self.cfg.log_retention_days} 天；"
+            "清理与压缩在启动时及每满 200 条写入后自动执行。"
+        )
+
         self._hint("修改配置文件后点「重新加载」生效；监护中的组会用新配置重新扫描。")
 
     def _section(self, title: str) -> None:
@@ -823,6 +860,58 @@ class Dashboard:
             os.startfile(self.config_path)
         except Exception as exc:
             messagebox.showerror("打开失败", str(exc), parent=self.root)
+
+    def _log_size_text(self) -> str:
+        path = os.path.join(self.data_dir, "chanshiguan.db")
+        try:
+            size = os.path.getsize(path) / 1024 / 1024
+        except OSError:
+            size = 0.0
+        limit = self.cfg.max_log_mb
+        return f"{size:.1f} MB" + (f" / {limit} MB" if limit else "（不限制）")
+
+    def _apply_settings(self) -> None:
+        """把「资源与日志」里的两个数值写回配置并重启监护。"""
+        try:
+            trim = int(self.trim_var.get().strip() or "0")
+            maxlog = int(self.maxlog_var.get().strip() or "0")
+        except ValueError:
+            messagebox.showwarning(
+                "数值不正确", "空闲回收填整数秒，日志上限填整数 MB。", parent=self.root
+            )
+            return
+        if trim < 0 or maxlog < 0:
+            messagebox.showwarning("数值不正确", "两个数值都不能是负数。", parent=self.root)
+            return
+        try:
+            fresh = Config.load(self.config_path)
+        except Exception as exc:
+            messagebox.showerror("配置读取失败", str(exc), parent=self.root)
+            return
+        fresh.idle_trim_seconds = trim
+        fresh.max_log_mb = maxlog
+        try:
+            fresh.save(self.config_path)
+        except Exception as exc:
+            messagebox.showerror("配置保存失败", str(exc), parent=self.root)
+            return
+        self.cfg = fresh
+        # 日志上限立即生效：重建存储连接会按新上限整理一次
+        self._stop_engine()
+        try:
+            self.store.close()
+            self.store = EventStore(
+                os.path.join(self.data_dir, "chanshiguan.db"),
+                fresh.log_retention_days,
+                fresh.max_log_mb * 1024 * 1024,
+            )
+        except Exception as exc:
+            self._append_log(f"日志库重开失败：{exc}", "error")
+        self._start_engine()
+        self._render_config()
+        self._append_log(
+            f"设置已保存：空闲回收 {trim or '关闭'}，日志上限 {maxlog or '不限'} MB", "info"
+        )
 
     def reload_config(self) -> None:
         try:

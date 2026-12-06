@@ -93,7 +93,11 @@ def main(argv: list[str] | None = None) -> int:
         print("铲屎官已在运行，本次启动已退出。", file=sys.stderr)
         return 0
 
-    store = EventStore(os.path.join(data_dir, "chanshiguan.db"), cfg.log_retention_days)
+    store = EventStore(
+        os.path.join(data_dir, "chanshiguan.db"),
+        cfg.log_retention_days,
+        cfg.max_log_mb * 1024 * 1024,
+    )
 
     printer = None
     if not args.quiet and cfg.show_console_log:

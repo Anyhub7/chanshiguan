@@ -634,6 +634,50 @@ def scenario_memory() -> None:
         log.close()
 
 
+def scenario_gui_settings() -> None:
+    """S23：工作日志最新在最上方；资源与日志设置可在界面保存并立即生效。"""
+    data = prepare("s23")
+    cfg = write_config(data)
+    if str(PROJECT) not in sys.path:
+        sys.path.insert(0, str(PROJECT))
+    os.environ["CHANSHIGUAN_INSTANCE_TAG"] = f"gui-settings-{os.getpid()}"
+    from chanshiguan.config import Config
+    from chanshiguan.gui import Dashboard
+
+    conf = Config.load(str(cfg))
+    app = Dashboard(conf, str(cfg), str(data), degraded=True, start_hidden=True)
+    lines: list[str] = []
+    saved: dict = {}
+    try:
+        app._append_log("较早的记录", "info")
+        app._append_log("最新的记录", "good")
+        app.root.update()
+        lines = app.log_text.get("1.0", "end").strip().splitlines()
+        newest_first = (
+            len(lines) >= 2 and "最新的记录" in lines[0] and "较早的记录" in lines[1]
+        )
+
+        app.trim_var.set("300")
+        app.maxlog_var.set("80")
+        app._apply_settings()
+        saved = json.loads(Path(cfg).read_text(encoding="utf-8"))
+        applied = (
+            saved.get("idle_trim_seconds") == 300
+            and saved.get("max_log_mb") == 80
+            and app.store.max_bytes == 80 * 1024 * 1024
+        )
+        record(
+            "AC-31 界面日志与资源设置",
+            "工作日志最新显示在最上方；空闲回收秒数与日志上限可在界面保存并立即生效",
+            newest_first and applied,
+            f"首行={lines[0][:26] if lines else '空'}；"
+            f"配置={saved.get('idle_trim_seconds')} 秒 / {saved.get('max_log_mb')} MB；"
+            f"存储上限={app.store.max_bytes} 字节",
+        )
+    finally:
+        app.quit()
+
+
 def scenario_global_exclusion() -> None:
     """S4：全局排除不建组、不清理。"""
     data = prepare("s4")
@@ -1448,6 +1492,7 @@ def main() -> int:
         ("S20 应用子进程规则", scenario_app_children),
         ("S21 安装根自动判定", scenario_install_root),
         ("S22 长跑内存", scenario_memory),
+        ("S23 界面日志与资源设置", scenario_gui_settings),
     ]
     for title, func in scenarios:
         print(f"\n--- {title} ---")

@@ -225,6 +225,8 @@ class Config:
     app_exclusions: list[AppExclusion] = field(default_factory=list)
     # --- 日志 ---
     log_retention_days: int = 30
+    # 数据库体积上限（MB），超出后按最旧优先删除并回收磁盘；0 表示不限制。
+    max_log_mb: int = 50
     keep_closed_groups: int = 50
     # --- 资源占用 ---
     # 界面收在托盘期间，每隔这么多秒把工作集交还系统一次；0 表示不回收。

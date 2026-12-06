@@ -253,6 +253,37 @@ class StoreTest(unittest.TestCase):
         self.assertEqual(removed, 1)
         self.assertEqual(self.store.count(), 0)
 
+    def test_maintain_shrinks_when_over_limit(self):
+        """超过体积上限时按最旧优先删除并回收磁盘，最近的记录保留。"""
+        store = EventStore(self.db, retention_days=30, max_bytes=64 * 1024)
+        try:
+            for index in range(600):
+                store.log("scan_tick", detail=f"第 {index} 轮，占位内容" + "x" * 40)
+            before_rows = store.count()
+            before_bytes = store._db_bytes()  # noqa: SLF001 - 直接核对体积
+            self.assertGreater(before_bytes, 64 * 1024)
+
+            removed, vacuumed = store.maintain(force=True)
+            self.assertGreater(removed, 0)
+            self.assertTrue(vacuumed)
+            self.assertLess(store.count(), before_rows)
+            self.assertLess(store._db_bytes(), before_bytes)  # noqa: SLF001
+            # 最新的记录必须还在
+            newest = store.recent(limit=1)
+            self.assertTrue(newest[0]["detail"].startswith("第 599"))
+        finally:
+            store.close()
+
+    def test_maintain_is_throttled(self):
+        """非强制模式下每小时最多整理一次。"""
+        store = EventStore(self.db, retention_days=30, max_bytes=0)
+        try:
+            store.maintain(force=True)
+            removed, vacuumed = store.maintain()
+            self.assertEqual((removed, vacuumed), (0, False))
+        finally:
+            store.close()
+
 
 if __name__ == "__main__":
     unittest.main()

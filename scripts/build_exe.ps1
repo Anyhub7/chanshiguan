@@ -13,6 +13,19 @@ if (-not (Test-Path $python)) {
 & $python -c "from chanshiguan.branding import save_ico; save_ico(r'assets\icon.ico')"
 
 # 2. 打包
+# 打包会重建 dist\铲屎官，先把运行数据（配置与日志库）搬出来，打完再搬回，
+# 否则每次升级都会清掉用户的 config.json 和 chanshiguan.db。
+$distApp = Join-Path $root "dist\铲屎官"
+$dataDir = Join-Path $distApp "data"
+$dataBackup = Join-Path $root "build\_data_backup"
+$hasData = Test-Path $dataDir
+if ($hasData) {
+    if (Test-Path $dataBackup) { Remove-Item $dataBackup -Recurse -Force }
+    New-Item -ItemType Directory -Path $dataBackup -Force | Out-Null
+    Copy-Item (Join-Path $dataDir "*") $dataBackup -Recurse -Force
+    Write-Host "已备份运行数据：$dataBackup"
+}
+
 & (Join-Path $root ".venv\Scripts\pyinstaller.exe") `
     --noconfirm --clean --onedir --windowed `
     --name "铲屎官" `
@@ -32,4 +45,12 @@ if (-not (Test-Path $exe)) {
     Write-Error "未生成 exe：$exe"
     exit 1
 }
+
+if ($hasData) {
+    New-Item -ItemType Directory -Path $dataDir -Force | Out-Null
+    Copy-Item (Join-Path $dataBackup "*") $dataDir -Recurse -Force
+    Remove-Item $dataBackup -Recurse -Force
+    Write-Host "已还原运行数据：$dataDir"
+}
+
 Write-Host "打包完成：$exe"

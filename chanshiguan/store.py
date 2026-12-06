@@ -42,11 +42,25 @@ COLUMNS = [
 
 
 class EventStore:
-    """单进程内多线程安全的事件存储。"""
+    """单进程内多线程安全的事件存储。
 
-    def __init__(self, db_path: str, retention_days: int = 30) -> None:
+    维护策略（长跑也不让日志无限长大）：
+    - 按 ``retention_days`` 删除过期事件；
+    - 数据库体积超过 ``max_bytes`` 时按最旧优先删除，并 ``VACUUM`` 把磁盘空间还给系统；
+    - 维护动作每 200 次写入或每小时最多做一次，避免频繁整理影响监护。
+    """
+
+    def __init__(
+        self,
+        db_path: str,
+        retention_days: int = 30,
+        max_bytes: int = 0,
+    ) -> None:
         self.path = db_path
         self.retention_days = retention_days
+        self.max_bytes = max(0, int(max_bytes))
+        self.last_maintain: tuple[float, int, bool] = (0.0, 0, False)
+        self._since_maintain = 0
         os.makedirs(os.path.dirname(os.path.abspath(db_path)), exist_ok=True)
         self._lock = threading.RLock()
         self._conn = sqlite3.connect(db_path, check_same_thread=False)
@@ -54,7 +68,7 @@ class EventStore:
         with self._lock:
             self._conn.executescript(SCHEMA)
             self._conn.commit()
-        self.purge_old()
+        self.maintain(force=True)
 
     # ---------------------------------------------------------------- 写入
 
@@ -87,6 +101,9 @@ class EventStore:
                 ),
             )
             self._conn.commit()
+        self._since_maintain += 1
+        if self._since_maintain >= 200:
+            self.maintain()
 
     # ---------------------------------------------------------------- 查询
 
@@ -127,14 +144,59 @@ class EventStore:
 
     # ---------------------------------------------------------------- 维护
 
-    def purge_old(self) -> int:
+    def _db_bytes(self) -> int:
+        pages = self._conn.execute("PRAGMA page_count").fetchone()[0]
+        size = self._conn.execute("PRAGMA page_size").fetchone()[0]
+        return int(pages) * int(size)
+
+    def _delete_expired(self) -> int:
         if self.retention_days <= 0:
             return 0
         cutoff = time.time() - self.retention_days * 86400
+        cur = self._conn.execute("DELETE FROM events WHERE ts < ?", (cutoff,))
+        self._conn.commit()
+        return cur.rowcount or 0
+
+    def _shrink_to(self, target_bytes: int) -> int:
+        """按最旧优先删除，直到预估体积落到目标之内（一次最多删掉一半）。"""
+        total = self.count()
+        if total <= 0:
+            return 0
+        size = self._db_bytes()
+        per_row = max(1, size // total)
+        need = max(1, (size - target_bytes) // per_row)
+        need = min(need, max(1, total // 2))
+        cur = self._conn.execute(
+            "DELETE FROM events WHERE id IN"
+            " (SELECT id FROM events ORDER BY id ASC LIMIT ?)",
+            (need,),
+        )
+        self._conn.commit()
+        return cur.rowcount or 0
+
+    def maintain(self, force: bool = False) -> tuple[int, bool]:
+        """定期整理：删过期、超体积就瘦身并回收磁盘。返回 (删除行数, 是否 VACUUM)。
+
+        非强制模式下每小时最多执行一次，避免整理动作本身影响监护。
+        """
+        if not force and time.time() - self.last_maintain[0] < 3600:
+            self._since_maintain = 0
+            return 0, False
+        vacuumed = False
         with self._lock:
-            cur = self._conn.execute("DELETE FROM events WHERE ts < ?", (cutoff,))
-            self._conn.commit()
-            return cur.rowcount or 0
+            deleted = self._delete_expired()
+            if self.max_bytes > 0 and self._db_bytes() > self.max_bytes:
+                deleted += self._shrink_to(self.max_bytes * 6 // 10)
+                self._conn.execute("VACUUM")
+                self._conn.commit()
+                vacuumed = True
+            self._since_maintain = 0
+            self.last_maintain = (time.time(), deleted, vacuumed)
+        return deleted, vacuumed
+
+    def purge_old(self) -> int:
+        with self._lock:
+            return self._delete_expired()
 
     def export_csv(self, csv_path: str) -> str:
         os.makedirs(os.path.dirname(os.path.abspath(csv_path)), exist_ok=True)
