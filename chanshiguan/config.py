@@ -233,6 +233,22 @@ class Config:
     # --- 资源占用 ---
     # 界面收在托盘期间，每隔这么多秒把工作集交还系统一次；0 表示不回收。
     idle_trim_seconds: int = 600
+    # --- 伴生服务 ---
+    # 某些应用会通过 services.exe 按需拉起自己的 Windows 服务，父子关系丢失，
+    # 既没有可见窗口，也不在主目录下，按常规归属判定抓不到。
+    # off     ：不处理
+    # suggest ：只在日志里提示"某服务随某应用启动"，不纳管、不停止
+    # auto    ：自动纳入该应用的组，应用退出时用 ControlService 正规停止（默认）
+    service_companion_mode: str = "auto"
+    # 服务进程启动时刻与组根启动时刻相差多少秒以内才算"随它启动"
+    service_bind_window_seconds: float = 10.0
+    # 服务正规停止超时后，是否降级为强制结束（默认否，避免触发服务恢复策略）
+    service_force_stop: bool = False
+    # 发送 SERVICE_CONTROL_STOP 后等待服务真正停下的秒数
+    service_stop_grace_seconds: float = 2.0
+    # 服务排除名单：服务名或可执行文件路径，支持通配符。
+    # 命中的服务无论模式如何都不会被纳管（例如被多个程序共用的服务）。
+    service_exclusions: list[str] = field(default_factory=list)
     # --- 展示 ---
     show_console_log: bool = True
 
@@ -284,6 +300,16 @@ class Config:
         data["app_exclusions"] = [r.to_dict() for r in self.app_exclusions]
         return data
 
+    def normalize(self) -> "Config":
+        """把枚举型字段收敛到合法取值，避免配置里写错字导致整块功能静默失效。"""
+        mode = (self.service_companion_mode or "auto").strip().lower()
+        self.service_companion_mode = mode if mode in ("off", "suggest", "auto") else "auto"
+        if self.service_bind_window_seconds < 1.0:
+            self.service_bind_window_seconds = 1.0
+        if self.service_stop_grace_seconds < 0.0:
+            self.service_stop_grace_seconds = 0.0
+        return self
+
     # ---------- 规则合并 ----------
 
     def effective_rules(self) -> list[ManualRule]:
@@ -319,7 +345,7 @@ class Config:
             data = json.load(fp)
         if not isinstance(data, dict):
             raise ValueError(f"配置文件格式错误，期望 JSON 对象：{path}")
-        return cls.from_dict(data)
+        return cls.from_dict(data).normalize()
 
     def save(self, path: str) -> None:
         os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
@@ -350,7 +376,7 @@ class Config:
                 note="同花顺（D 盘）辅助进程，跟随主程序退出",
             ),
         ]
-        return cfg
+        return cfg.normalize()
 
 
 def upgrade_config_file(path: str) -> tuple[bool, list[str]]:

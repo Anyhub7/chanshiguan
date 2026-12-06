@@ -479,5 +479,258 @@ class EngineScenarioTest(unittest.TestCase):
         self.assertTrue(any(row["result"] == "disabled" for row in notes))
 
 
+SERVICES_EXE = make(800, 4, "services.exe", r"C:\Windows\System32\services.exe", 1.0)
+
+
+def svc(pid: int, name: str, path: str, create_time: float) -> ProcessInfo:
+    """模拟被 services.exe 拉起的服务宿主进程：父进程是 services.exe 本身。"""
+    return ProcessInfo(
+        pid=pid,
+        ppid=800,
+        name=name,
+        exe=path,
+        create_time=create_time,
+        cmdline=(path,),
+    )
+
+
+class CompanionServiceTest(unittest.TestCase):
+    """S25：伴生服务自动捕获 + 正规停止。"""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.store = EventStore(os.path.join(self.tmp.name, "events.db"))
+        self.cfg = Config.default()
+        self.cfg.scope_paths = [r"E:\Apps"]
+        self.cfg.adopt_existing_on_start = True
+        self.cfg.cleanup_delay_seconds = 1.0
+        self.engine = Engine(self.cfg, self.store, window_provider=lambda: None)
+        self.app = make(1000, 500, "fake_app.exe", r"E:\Apps\Foo\fake_app.exe", 100.0)
+
+    def tearDown(self):
+        self.store.close()
+        self.tmp.cleanup()
+
+    def scan(self, procs, now, running=None, detail=None, stop=None, term=None):
+        """跑一轮扫描，同时决定"这台机器上有哪些服务"的假答案。"""
+        patches = [
+            mock.patch("chanshiguan.engine.iter_processes", return_value=list(procs)),
+            mock.patch(
+                "chanshiguan.engine.services.running_service_pids",
+                return_value=dict(running or {}),
+            ),
+        ]
+        if detail is not None:
+            patches.append(
+                mock.patch("chanshiguan.engine.services.service_detail", side_effect=detail)
+            )
+        if stop is not None:
+            patches.append(
+                mock.patch("chanshiguan.engine.services.stop_service", side_effect=stop)
+            )
+        if term is not None:
+            patches.append(
+                mock.patch("chanshiguan.engine.terminate_process", side_effect=term)
+            )
+        for p in patches:
+            p.start()
+        try:
+            self.engine.scan_once(now=now)
+        finally:
+            for p in patches:
+                p.stop()
+
+    def detail(self, **kw):
+        from chanshiguan.services import ServiceInfo
+
+        base = dict(start_type="manual", status="running", pid=0)
+        base.update(kw)
+        return lambda name: ServiceInfo(name=name, **base)
+
+    def members(self):
+        state = self.engine.snapshot_state()
+        return {m["pid"]: m for m in state[0]["members"]} if state else {}
+
+    def test_same_root_service_is_captured_and_stopped(self):
+        # 第 1 轮：只登记基线，此时没有服务进程
+        self.scan([CMD, SERVICES_EXE, self.app], 100.0, running={})
+        service = svc(1200, "foo_svc.exe", r"E:\Apps\Foo\svc\foo_svc.exe", 100.3)
+        detail = self.detail(binpath='"E:\\Apps\\Foo\\svc\\foo_svc.exe"')
+
+        # 第 2 轮：服务被拉起 -> 自动入组
+        self.scan(
+            [CMD, SERVICES_EXE, self.app, service],
+            100.5,
+            running={1200: "FooSvc"},
+            detail=detail,
+        )
+        members = self.members()
+        self.assertIn(1200, members)
+        self.assertEqual(members[1200]["basis"], "service")
+        self.assertEqual(members[1200]["service_name"], "FooSvc")
+        joined = [e for e in self.store.by_event("member_joined", limit=200) if e["pid"] == 1200]
+        self.assertEqual(len(joined), 1)
+
+        # 主进程退出 -> 延迟窗口后清理，走正规停止而不是结束进程
+        stop = lambda name, grace: "service_stopped"
+        term = lambda pid, ct, ms: "terminated"
+        self.scan([CMD, SERVICES_EXE, service], 101.0, running={1200: "FooSvc"})
+        self.scan(
+            [CMD, SERVICES_EXE, service],
+            103.0,
+            running={1200: "FooSvc"},
+            detail=detail,
+            stop=stop,
+            term=term,
+        )
+        results = [r for r in self.store.by_event("cleanup_result", limit=200) if r["pid"] == 1200]
+        self.assertEqual(len(results), 1)
+        self.assertEqual(results[0]["result"], "service_stopped")
+        self.assertIn("FooSvc", results[0]["detail"])
+
+    def test_stop_service_is_called_instead_of_terminate(self):
+        self.scan([CMD, SERVICES_EXE, self.app], 100.0, running={})
+        service = svc(1200, "foo_svc.exe", r"E:\Apps\Foo\svc\foo_svc.exe", 100.3)
+        detail = self.detail(binpath='"E:\\Apps\\Foo\\svc\\foo_svc.exe"')
+        self.scan([CMD, SERVICES_EXE, self.app, service], 100.5, running={1200: "FooSvc"}, detail=detail)
+
+        calls = []
+
+        def stop(name, grace):
+            calls.append(name)
+            return "service_stopped"
+
+        def term(pid, ct, ms):
+            raise AssertionError("服务成员不应被 terminate_process 结束")
+
+        self.scan([CMD, SERVICES_EXE, service], 101.0, running={1200: "FooSvc"})
+        self.scan(
+            [CMD, SERVICES_EXE, service],
+            103.0,
+            running={1200: "FooSvc"},
+            detail=detail,
+            stop=stop,
+            term=term,
+        )
+        self.assertEqual(calls, ["FooSvc"])
+
+    def test_service_that_joined_by_dir_still_uses_stop_service(self):
+        """兜底：万一个服务宿主没走 services.exe（脱离树形判定），而是被
+        "目录同源"收进了组，清理时也必须按 PID 现状识别成服务并走停止接口。"""
+        self.scan([CMD, SERVICES_EXE, self.app], 100.0, running={})
+        stray = make(1210, 9999, "foo_svc.exe", r"E:\Apps\Foo\foo_svc.exe", 100.3)
+        self.scan([CMD, SERVICES_EXE, self.app, stray], 100.5, running={1210: "FooSvc"})
+        members = self.members()
+        self.assertEqual(members[1210]["basis"], "dir")
+
+        calls = []
+        with mock.patch("chanshiguan.engine.iter_processes", return_value=[CMD, SERVICES_EXE, stray]), \
+             mock.patch("chanshiguan.engine.services.running_service_pids", return_value={1210: "FooSvc"}), \
+             mock.patch("chanshiguan.engine.services.stop_service", side_effect=lambda n, g: calls.append(n) or "service_stopped"), \
+             mock.patch("chanshiguan.engine.terminate_process", side_effect=AssertionError("不应强杀服务")):
+            self.engine.scan_once(now=101.0)
+            self.engine.scan_once(now=103.0)
+        self.assertEqual(calls, ["FooSvc"])
+
+    def test_protected_service_is_skipped(self):
+        self.scan([CMD, SERVICES_EXE, self.app], 100.0, running={})
+        service = svc(1200, "MsMpEng.exe", r"E:\Apps\Foo\msmpeng.exe", 100.3)
+        detail = self.detail(binpath='"E:\\Apps\\Foo\\msmpeng.exe"')
+        self.scan([CMD, SERVICES_EXE, self.app, service], 100.5, running={1200: "WinDefend"}, detail=detail)
+        self.assertNotIn(1200, self.members())
+        skips = [r for r in self.store.by_event("service_skip", limit=200) if r["pid"] == 1200]
+        self.assertTrue(skips)
+
+    def test_auto_start_service_is_skipped(self):
+        self.scan([CMD, SERVICES_EXE, self.app], 100.0, running={})
+        service = svc(1200, "foo_svc.exe", r"E:\Apps\Foo\foo_svc.exe", 100.3)
+        detail = self.detail(start_type="auto", binpath='"E:\\Apps\\Foo\\foo_svc.exe"')
+        self.scan([CMD, SERVICES_EXE, self.app, service], 100.5, running={1200: "FooSvc"}, detail=detail)
+        self.assertNotIn(1200, self.members())
+
+    def test_system32_service_is_skipped(self):
+        self.scan([CMD, SERVICES_EXE, self.app], 100.0, running={})
+        service = svc(1200, "dllhost.exe", r"C:\Windows\System32\dllhost.exe", 100.3)
+        detail = self.detail(binpath=r"C:\Windows\System32\dllhost.exe")
+        self.scan([CMD, SERVICES_EXE, self.app, service], 100.5, running={1200: "SomeSvc"}, detail=detail)
+        self.assertNotIn(1200, self.members())
+
+    def test_user_exclusion_skips_service(self):
+        self.cfg.service_exclusions = ["*FooSvc*"]
+        self.scan([CMD, SERVICES_EXE, self.app], 100.0, running={})
+        service = svc(1200, "foo_svc.exe", r"E:\Apps\Foo\foo_svc.exe", 100.3)
+        detail = self.detail(binpath='"E:\\Apps\\Foo\\foo_svc.exe"')
+        self.scan([CMD, SERVICES_EXE, self.app, service], 100.5, running={1200: "FooSvc"}, detail=detail)
+        self.assertNotIn(1200, self.members())
+
+    def test_suggest_mode_does_not_bind(self):
+        self.cfg.service_companion_mode = "suggest"
+        self.scan([CMD, SERVICES_EXE, self.app], 100.0, running={})
+        service = svc(1200, "foo_svc.exe", r"E:\Apps\Foo\foo_svc.exe", 100.3)
+        detail = self.detail(binpath='"E:\\Apps\\Foo\\foo_svc.exe"')
+        self.scan([CMD, SERVICES_EXE, self.app, service], 100.5, running={1200: "FooSvc"}, detail=detail)
+        self.assertNotIn(1200, self.members())
+        self.assertTrue(self.store.by_event("service_candidate", limit=200))
+
+    def test_off_mode_is_inert(self):
+        self.cfg.service_companion_mode = "off"
+        self.scan([CMD, SERVICES_EXE, self.app], 100.0, running={})
+        service = svc(1200, "foo_svc.exe", r"E:\Apps\Foo\foo_svc.exe", 100.3)
+        self.scan([CMD, SERVICES_EXE, self.app, service], 100.5, running={1200: "FooSvc"})
+        self.assertNotIn(1200, self.members())
+
+    def test_ambiguous_groups_do_not_bind(self):
+        """同时有两个应用在跑，服务归属有歧义，宁可不绑也不误绑。"""
+        other = make(1010, 500, "other.exe", r"E:\Apps\Bar\other.exe", 100.0)
+        self.scan([CMD, SERVICES_EXE, self.app, other], 100.0, running={})
+        service = svc(
+            1200,
+            "foo_svc.exe",
+            r"E:\Other\foo_svc.exe",  # 与谁都不在同一个根，只能靠时间窗口
+            100.3,
+        )
+        detail = self.detail(binpath='"E:\\Other\\foo_svc.exe"')
+        self.scan(
+            [CMD, SERVICES_EXE, self.app, other, service],
+            100.5,
+            running={1200: "FooSvc"},
+            detail=detail,
+        )
+        self.assertNotIn(1200, self.members())
+        skips = [r for r in self.store.by_event("service_skip", limit=200) if r["pid"] == 1200]
+        self.assertTrue(any(r["result"] == "ambiguous" for r in skips))
+
+    def test_window_tier_binds_unique_group(self):
+        """只有一个应用在跑，且服务是它启动瞬间出现的 -> 按时间窗口绑定。"""
+        self.scan([CMD, SERVICES_EXE, self.app], 100.0, running={})
+        service = svc(1200, "foo_svc.exe", r"E:\Thirdparty\foo_svc.exe", 100.3)
+        detail = self.detail(binpath='"E:\\Thirdparty\\foo_svc.exe"')
+        self.scan([CMD, SERVICES_EXE, self.app, service], 100.5, running={1200: "FooSvc"}, detail=detail)
+        members = self.members()
+        self.assertIn(1200, members)
+        self.assertEqual(members[1200]["basis"], "service")
+
+    def test_service_started_before_group_is_still_adopted(self):
+        """服务先起、应用后开：待定队列要能补绑。"""
+        self.scan([CMD, SERVICES_EXE], 100.0, running={})
+        service = svc(1200, "foo_svc.exe", r"E:\Apps\Foo\foo_svc.exe", 100.2)
+        detail = self.detail(binpath='"E:\\Apps\\Foo\\foo_svc.exe"')
+        self.scan([CMD, SERVICES_EXE, service], 100.4, running={1200: "FooSvc"}, detail=detail)
+        self.assertNotIn(1200, self.members())  # 还没有组，先进待定队列
+
+        self.scan([CMD, SERVICES_EXE, service, self.app], 100.6, running={1200: "FooSvc"}, detail=detail)
+        self.assertIn(1200, self.members())
+
+    def test_stale_pending_service_is_dropped(self):
+        self.scan([CMD, SERVICES_EXE], 100.0, running={})
+        service = svc(1200, "foo_svc.exe", r"E:\Else\foo_svc.exe", 100.2)
+        detail = self.detail(binpath=r"E:\Else\foo_svc.exe")
+        self.scan([CMD, SERVICES_EXE, service], 100.4, running={1200: "FooSvc"}, detail=detail)
+        # 超过 window*3 仍无人认领 -> 丢弃并记 service_unbound
+        self.scan([CMD, SERVICES_EXE, service], 140.0, running={1200: "FooSvc"}, detail=detail)
+        self.assertNotIn(1200, self.members())
+        self.assertTrue(self.store.by_event("service_unbound", limit=200))
+
+
 if __name__ == "__main__":
     unittest.main()

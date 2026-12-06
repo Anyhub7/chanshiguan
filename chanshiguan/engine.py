@@ -15,7 +15,7 @@ from typing import Any
 
 import psutil
 
-from . import ownership
+from . import ownership, services
 from .config import Config
 from .models import (
     BASIS_ROOT,
@@ -86,6 +86,12 @@ class Engine:
         self._launcher_pids: set[int] = set()
         self._adopted = False
         self._next_gid = 1
+        # 伴生服务：services.exe 的子进程集合；首轮只登记基线，不绑定
+        self._service_child_pids: set[int] = set()
+        self._service_seen_pids: set[int] = set()
+        self._service_baseline_done = False
+        # 已出现但还没认领归属的服务进程：pid -> 首次看到的时间
+        self._pending_services: dict[int, float] = {}
         self._lock = threading.RLock()
         self._stop = threading.Event()
 
@@ -150,7 +156,11 @@ class Engine:
             self._reconcile_identity(snapshot, now)
             self._handover_launcher_groups(snapshot, now)
             self._advance_liveness(snapshot, now)
+            # 服务宿主进程（services.exe 的直接子进程）不参与常规归属判定，
+            # 只由伴生服务那一套（含护栏与分级绑定）决定要不要纳管。
+            self._service_child_pids = self._service_child_pids_of(snapshot)
             self._collect_members(snapshot, now, visible)
+            self._capture_companion_services(snapshot, now, self._service_child_pids)
             self._run_due_cleanup(snapshot, now, visible)
             self._prune_closed()
             self._prune_stale(snapshot)
@@ -384,6 +394,11 @@ class Engine:
                 self._note_skip(info, reason)
                 continue
 
+            if info.pid in self._service_child_pids:
+                # 服务宿主：交给伴生服务判定（护栏 + 分级绑定），不走父子/同目录
+                self._note_skip(info, "service_host")
+                continue
+
             if self._binding_settled(info):
                 # 自上次组结构变化以来源属判定已失败过一次，本轮不必重试。
                 # 组一旦新增或关闭会推进 epoch，届时全体重算。
@@ -538,6 +553,7 @@ class Engine:
         basis: str,
         now: float,
         rule_id: str = "",
+        service_name: str = "",
     ) -> None:
         group.members[info.pid] = Member(
             pid=info.pid,
@@ -549,10 +565,13 @@ class Engine:
             last_seen=now,
             rule_id=rule_id,
             cmdline=info.cmdline,
+            service_name=service_name,
         )
         self.pid_index[info.pid] = group.gid
         self.known[info.pid] = info.create_time
         detail = f"rule={rule_id}" if rule_id else ""
+        if service_name:
+            detail = f"服务 {service_name}"
         self.log(
             "member_joined",
             gid=group.gid,
@@ -660,6 +679,206 @@ class Engine:
         self._evaluated.pop(pid, None)
         self.pid_index.pop(pid, None)
 
+    # ---------------------------------------------------------------- 伴生服务
+
+    def _service_child_pids_of(self, snapshot: dict[int, ProcessInfo]) -> set[int]:
+        """services.exe 的直接子进程 PID 集合（服务进程都在这里）。"""
+        svc_pid = 0
+        for info in snapshot.values():
+            if info.name.lower() == "services.exe" and info.pid not in (0, 4):
+                svc_pid = info.pid
+                break
+        if not svc_pid:
+            return set()
+        return {info.pid for info in snapshot.values() if info.ppid == svc_pid}
+
+    def _capture_companion_services(
+        self,
+        snapshot: dict[int, ProcessInfo],
+        now: float,
+        current: set[int] | None = None,
+    ) -> None:
+        """把"随应用一起被拉起的手动服务"归入该应用的组。
+
+        服务由 services.exe 跨进程拉起，父子关系丢失、没有可见窗口，常规
+        判定抓不到；手动启动的服务又不会自己起来，一定有应用在拉它。所以
+        这里用两道闸：
+
+        1. ``ownership.service_guard``：能不能纳管（启动类型/路径/保护名单）；
+        2. ``ownership.service_bind_tier``：该归给谁（同一安装根 > 同一厂商
+           目录 > 启动时间窗口）。
+
+        成本控制：只有 services.exe 出现新的子进程时才枚举服务表（0.7 ms），
+        平时这一段完全是空的。候选只在首次出现时查一次详情（0.01 ms/条），
+        结果缓存在 ``_pending_services`` 里，直到绑定或超窗。
+        """
+        mode = (self.cfg.service_companion_mode or "auto").strip().lower()
+        if current is None:
+            current = self._service_child_pids_of(snapshot)
+        new_pids = current - self._service_seen_pids
+        self._service_seen_pids = current
+
+        if not self._service_baseline_done:
+            # 首轮只登记基线：此刻已经在跑的服务不是"随某个应用刚启动"的。
+            self._service_baseline_done = True
+            return
+        if mode == "off":
+            self._pending_services.clear()
+            return
+
+        window = max(1.0, float(self.cfg.service_bind_window_seconds))
+        expire_after = window * 3
+
+        # 1. 新出现的服务进程进入待定队列（记首次看到的时间）
+        for pid in new_pids:
+            if pid not in self._pending_services:
+                self._pending_services[pid] = now
+
+        # 2. 清掉已经失效的：进程没了、或等太久仍无人认领
+        for pid in list(self._pending_services):
+            first_seen = self._pending_services[pid]
+            if pid not in snapshot or pid in self.pid_index:
+                self._pending_services.pop(pid, None)
+            elif now - first_seen > expire_after:
+                info = snapshot.get(pid)
+                self._pending_services.pop(pid, None)
+                if info is not None:
+                    self.log(
+                        "service_unbound",
+                        pid=pid,
+                        name=info.name,
+                        path=info.exe,
+                        basis="service",
+                        result="no_owner",
+                        detail=f"{expire_after:.0f}s 内没有应用认领，未纳入任何组",
+                    )
+
+        if not self._pending_services:
+            return
+
+        # 3. 一次性拿 pid -> 服务名，只对候选查详情
+        running = services.running_service_pids()
+        active_groups = [
+            g for g in self.groups.values() if g.status == GROUP_ACTIVE
+        ]
+
+        for pid in list(self._pending_services):
+            info = snapshot.get(pid)
+            if info is None:
+                self._pending_services.pop(pid, None)
+                continue
+            service_name = running.get(pid, "")
+            if not service_name:
+                continue  # 不是"运行中的服务"（比如普通子进程），下一轮再说
+
+            detail = services.service_detail(service_name)
+            if detail is None:
+                # 无权限或服务已消失：不作为候选，留痕便于排查
+                self._pending_services.pop(pid, None)
+                self.log(
+                    "service_skip",
+                    pid=pid,
+                    name=info.name,
+                    path=info.exe,
+                    basis="service",
+                    result="no_detail",
+                    detail=f"服务 {service_name} 详情不可读（多半是缺少管理员权限）",
+                )
+                continue
+
+            ok, reason = ownership.service_guard(
+                detail.name,
+                detail.binpath,
+                detail.start_type,
+                self.cfg.service_exclusions,
+            )
+            if not ok:
+                self._pending_services.pop(pid, None)
+                self.log(
+                    "service_skip",
+                    pid=pid,
+                    name=info.name,
+                    path=info.exe,
+                    basis="service",
+                    result=reason,
+                    detail=f"服务 {detail.name} 不纳管",
+                )
+                continue
+
+            # 按可信度给每个活跃组打 tier，取最高一档；同档多个组视为歧义
+            first_seen = self._pending_services[pid]
+            scored: list[tuple[int, int, object]] = []
+            for group in active_groups:
+                tier = ownership.service_bind_tier(
+                    detail.binpath,
+                    detail.name,
+                    group.root_exe,
+                    group.root_dir,
+                    first_seen,
+                    group.create_time,
+                    window,
+                )
+                if not tier:
+                    continue
+                rank = {"same_root": 3, "same_vendor": 2, "window": 1}[tier]
+                scored.append((rank, group.gid, (tier, group)))
+
+            if not scored:
+                continue  # 还没有可信归属，留在队列里等下一轮（窗口会兜住）
+
+            best_rank = max(item[0] for item in scored)
+            best = [item for item in scored if item[0] == best_rank]
+            if len(best) > 1:
+                # 同一可信度命中多个组：宁可不绑，也不能错绑
+                self._pending_services.pop(pid, None)
+                self.log(
+                    "service_skip",
+                    pid=pid,
+                    name=info.name,
+                    path=info.exe,
+                    basis="service",
+                    result="ambiguous",
+                    detail=f"服务 {detail.name} 同时符合 {len(best)} 个应用组，放弃绑定",
+                )
+                continue
+
+            tier, group = best[0][2]
+            self._pending_services.pop(pid, None)
+
+            if mode == "suggest":
+                self.log(
+                    "service_candidate",
+                    gid=group.gid,
+                    pid=pid,
+                    name=info.name,
+                    path=info.exe,
+                    basis="service",
+                    result="suggest",
+                    detail=(
+                        f"服务 {detail.name} 随「{group.root_name}」启动"
+                        f"（依据 {tier}），模式为仅提示，未纳管"
+                    ),
+                )
+                continue
+
+            self._join(
+                group,
+                info,
+                "service",
+                now,
+                service_name=detail.name,
+            )
+            self.log(
+                "service_captured",
+                gid=group.gid,
+                pid=pid,
+                name=info.name,
+                path=info.exe,
+                basis="service",
+                result=tier,
+                detail=f"服务 {detail.name} 已随「{group.root_name}」纳管（依据 {tier}）",
+            )
+
     # ---------------------------------------------------------------- 清理
 
     def _run_due_cleanup(
@@ -682,6 +901,8 @@ class Engine:
         now: float,
         visible: set[int] | None = None,
     ) -> None:
+        # 清理时按需查一次"pid -> 运行中服务名"，用于把服务交给正规停止接口
+        membership_services: dict[int, str] | None = None
         self.log(
             "cleanup_start",
             gid=group.gid,
@@ -793,6 +1014,39 @@ class Engine:
                     )
                     break
             else:
+                # 只要这个 PID 此刻是"运行中的服务"，就走正规停止指令：
+                # 直接 TerminateProcess 会被服务的故障恢复策略判成崩溃并自动
+                # 重启，反而清不干净。按 pid 现场判断还能兜住"服务是被目录
+                # 同源规则收进组"的情况（此时 basis 不是 service）。
+                if membership_services is None:
+                    membership_services = services.running_service_pids()
+                service_name = membership_services.get(member.pid, "")
+                if not service_name and member.basis == "service":
+                    service_name = member.service_name
+                if service_name:
+                    outcome = services.stop_service(
+                        service_name,
+                        float(self.cfg.service_stop_grace_seconds),
+                    )
+                    if outcome == "service_stop_timeout" and self.cfg.service_force_stop:
+                        fallback = terminate_process(
+                            member.pid,
+                            member.create_time,
+                            self.cfg.graceful_timeout_ms,
+                        )
+                        if fallback in ("terminated", "killed", "gone"):
+                            outcome = "service_forced"
+                    self.log(
+                        "cleanup_result",
+                        gid=group.gid,
+                        pid=member.pid,
+                        name=member.name,
+                        path=member.exe,
+                        basis=member.basis,
+                        result=outcome,
+                        detail=f"服务 {service_name}",
+                    )
+                    continue
                 outcome = terminate_process(
                     member.pid,
                     member.create_time,
@@ -837,6 +1091,9 @@ class Engine:
         """
         for info in snapshot.values():
             if info.pid in self.pid_index or info.pid == self.self_pid:
+                continue
+            if info.pid in self._service_child_pids:
+                # 服务宿主交给伴生服务判定，这里不按父子/同目录收拢
                 continue
             if self._is_self_instance(info) or info.pid in self._launcher_pids:
                 continue
@@ -925,6 +1182,7 @@ class Engine:
                                 "name": m.name,
                                 "basis": m.basis,
                                 "rule_id": m.rule_id,
+                                "service_name": m.service_name,
                                 "is_root": m.pid == group.root_pid,
                             }
                             for m in sorted(group.members.values(), key=lambda m: m.pid)

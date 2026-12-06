@@ -10,6 +10,8 @@
 
 from __future__ import annotations
 
+import os
+
 from .config import AppExclusion, Config, ManualRule
 from .models import ProcessInfo
 from .winutil import (
@@ -260,3 +262,158 @@ def app_exclusion_match(exclusion: AppExclusion, root_name: str, root_path: str,
         if not (glob_match(info.name, exclusion.process) or glob_match(target, exclusion.process)):
             return False
     return True
+
+
+# ---------------------------------------------------------------- 伴生服务判定
+
+# 硬保护名单：安全的底线。这些服务即使被某个应用按需拉起，也不停止——
+# 它们分别属于系统安全组件、系统搜索/索引、以及被多款软件共用的授权服务。
+SERVICE_PROTECTED_KEYWORDS: tuple[str, ...] = (
+    "defender",
+    "windefend",
+    "sense",
+    "securityhealth",
+    "wscsvc",
+    "mpssvc",
+    "bits",
+    "wsearch",
+    "wmpnetwk",
+    "flexnet",
+    "clicktorun",
+)
+
+# 这些目录下的服务一律不碰：系统目录与安全组件目录。
+_SERVICE_EXCLUDE_DIR_PARTS: tuple[str, ...] = (
+    "\\windows\\",
+    "\\program files\\windows defender",
+    "\\programdata\\microsoft\\windows defender",
+)
+
+# 用作"厂商同名"比对的弱词：目录名里出现这些词不能证明是同一家的东西。
+_GENERIC_DIR_TOKENS: frozenset[str] = frozenset(
+    {
+        "program files",
+        "program files (x86)",
+        "programdata",
+        "appdata",
+        "local",
+        "locallow",
+        "roaming",
+        "bin",
+        "bin64",
+        "x64",
+        "x86",
+        "service",
+        "services",
+        "common files",
+        "common",
+        "update",
+        "updater",
+        "launcher",
+        "plugins",
+        "plugin",
+        "tools",
+        "lib",
+        "lib64",
+        "dist",
+        "windows",
+        "microsoft",
+    }
+)
+
+
+def _dir_tokens(path: str) -> list[str]:
+    """把路径拆成小写"厂商名"候选：从末级往前取两段，去掉泛用词。"""
+    text = (path or "").replace("/", "\\").strip("\\")
+    if not text:
+        return []
+    parts = [p for p in text.split("\\") if p]
+    tokens: list[str] = []
+    for part in reversed(parts[-3:]):
+        lowered = part.strip().lower()
+        if not lowered or lowered in _GENERIC_DIR_TOKENS:
+            continue
+        tokens.append(lowered)
+    return tokens
+
+
+def service_guard(
+    service_name: str,
+    service_binpath: str,
+    start_type: str,
+    exclusions: list[str] | None = None,
+) -> tuple[bool, str]:
+    """第一道闸：这个服务"能不能"被纳管。
+
+    顺序：启动类型 -> 路径 -> 硬保护关键词 -> 用户排除名单。
+    与"它属于哪个应用"无关，纯粹是安全护栏。
+    """
+    if (start_type or "").lower() != "manual":
+        return False, "not_manual"
+
+    from .services import exe_from_binpath
+
+    exe_path = exe_from_binpath(service_binpath)
+    if not exe_path:
+        return False, "no_path"
+
+    lowered_path = exe_path.lower().replace("/", "\\")
+    for part in _SERVICE_EXCLUDE_DIR_PARTS:
+        if part in lowered_path:
+            return False, "system_dir"
+
+    haystack = f"{(service_name or '').lower()}\n{lowered_path}"
+    for keyword in SERVICE_PROTECTED_KEYWORDS:
+        if keyword in haystack:
+            return False, f"protected:{keyword}"
+
+    for pattern in exclusions or ():
+        if not pattern:
+            continue
+        if glob_match(service_name, pattern) or glob_match(exe_path, pattern):
+            return False, "user_excluded"
+
+    return True, "ok"
+
+
+def service_bind_tier(
+    service_exe: str,
+    service_name: str,
+    group_root_exe: str,
+    group_root_dir: str,
+    service_first_seen: float,
+    group_create_time: float,
+    window_seconds: float,
+) -> str:
+    r"""第二道闸：这个服务"该归给哪个应用"，返回归属依据。
+
+    按可信度从高到低：
+
+    ``same_root``   服务程序与主程序在同一安装根下。最强信号，不受时间窗口
+                    限制——同一目录里装的东西，按需服务基本就是它自己的。
+    ``same_vendor`` 服务程序所在目录的厂商词与主程序目录的厂商词一致
+                    （如 ``C:\ProgramData\Nutstore`` 对
+                    ``C:\Program Files\Nutstore``）。次强，同样不看时间。
+    ``window``      服务首次出现时刻与主程序启动时刻相差在窗口内。最弱，
+                    只用于前两者都不成立时。
+
+    都不成立返回空串（不绑定）。
+    """
+    from .services import exe_from_binpath
+
+    service_path = exe_from_binpath(service_exe)
+    if service_path and group_root_exe:
+        if same_install_root(service_path, group_root_exe):
+            return "same_root"
+
+        service_dirs = _dir_tokens(os.path.dirname(service_path))
+        root_dirs = _dir_tokens(
+            group_root_dir or os.path.dirname(group_root_exe)
+        )
+        if service_dirs and root_dirs and service_dirs[0] == root_dirs[0]:
+            return "same_vendor"
+
+    if abs(service_first_seen - group_create_time) <= window_seconds:
+        return "window"
+
+    return ""

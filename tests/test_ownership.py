@@ -170,5 +170,126 @@ class AppExclusionTest(unittest.TestCase):
         )
 
 
+class CompanionServiceRulesTest(unittest.TestCase):
+    """伴生服务两道闸的纯函数规则。"""
+
+    # ---------------------------------------------------------- 闸 1：护栏
+
+    def test_manual_service_in_app_dir_passes(self):
+        ok, reason = ownership.service_guard(
+            "FooSvc", r'"E:\Apps\Foo\svc\foo.exe" /run', "manual", []
+        )
+        self.assertTrue(ok)
+        self.assertEqual(reason, "ok")
+
+    def test_auto_start_is_rejected(self):
+        ok, reason = ownership.service_guard("FooSvc", r"E:\Apps\Foo\foo.exe", "auto", [])
+        self.assertFalse(ok)
+        self.assertEqual(reason, "not_manual")
+
+    def test_unknown_start_type_is_rejected(self):
+        ok, _ = ownership.service_guard("FooSvc", r"E:\Apps\Foo\foo.exe", "", [])
+        self.assertFalse(ok)
+
+    def test_system_dir_is_rejected(self):
+        ok, reason = ownership.service_guard(
+            "FooSvc", r"C:\Windows\System32\svchost.exe -k netsvcs", "manual", []
+        )
+        self.assertFalse(ok)
+        self.assertEqual(reason, "system_dir")
+
+    def test_defender_dir_is_rejected(self):
+        ok, reason = ownership.service_guard(
+            "FooSvc",
+            r"C:\ProgramData\Microsoft\Windows Defender\Platform\x\MsMpEng.exe",
+            "manual",
+            [],
+        )
+        self.assertFalse(ok)
+        self.assertEqual(reason, "system_dir")
+
+    def test_protected_keyword_is_case_insensitive(self):
+        # 真实服务名是大小写混杂的 WinDefend，护栏必须能拦住
+        ok, reason = ownership.service_guard(
+            "WinDefend", r"E:\Apps\Foo\MsMpEng.exe", "manual", []
+        )
+        self.assertFalse(ok)
+        self.assertTrue(reason.startswith("protected:"))
+
+    def test_user_exclusion_wins(self):
+        ok, reason = ownership.service_guard(
+            "FooSvc", r"E:\Apps\Foo\foo.exe", "manual", ["FooSvc"]
+        )
+        self.assertFalse(ok)
+        self.assertEqual(reason, "user_excluded")
+
+    def test_user_exclusion_supports_glob(self):
+        ok, _ = ownership.service_guard(
+            "FooSvc2", r"E:\Apps\Foo\foo.exe", "manual", ["Foo*"]
+        )
+        self.assertFalse(ok)
+
+    # ---------------------------------------------------------- 闸 2：分级
+
+    def test_same_root_is_strongest(self):
+        tier = ownership.service_bind_tier(
+            r'"E:\Apps\Foo\svc\foo.exe"',
+            "FooSvc",
+            r"E:\Apps\Foo\fake_app.exe",
+            r"E:\Apps\Foo",
+            200.0,
+            100.0,
+            10.0,
+        )
+        self.assertEqual(tier, "same_root")
+
+    def test_same_vendor_matches_across_roots(self):
+        # 坚果云这类：服务在 ProgramData 下，主程序在 Program Files 下
+        tier = ownership.service_bind_tier(
+            r'"C:\ProgramData\Nutstore\bin\NutstoreSvc.exe"',
+            "NutstoreService",
+            r"C:\Program Files\Nutstore\Nutstore.exe",
+            r"C:\Program Files\Nutstore",
+            500.0,
+            100.0,
+            10.0,
+        )
+        self.assertEqual(tier, "same_vendor")
+
+    def test_window_only_binds_within_window(self):
+        args = (
+            r'"E:\Thirdparty\foo.exe"',
+            "FooSvc",
+            r"E:\Apps\Foo\fake_app.exe",
+            r"E:\Apps\Foo",
+        )
+        self.assertEqual(ownership.service_bind_tier(*args, 105.0, 100.0, 10.0), "window")
+        self.assertEqual(ownership.service_bind_tier(*args, 130.0, 100.0, 10.0), "")
+
+    def test_same_name_service_file_still_binds_by_root(self):
+        tier = ownership.service_bind_tier(
+            r'"E:\Apps\Everything\Everything.exe" -svc',
+            "Everything",
+            r"E:\Apps\Everything\Everything.exe",
+            r"E:\Apps\Everything",
+            500.0,
+            100.0,
+            10.0,
+        )
+        self.assertEqual(tier, "same_root")
+
+    def test_unrelated_service_out_of_window_does_not_bind(self):
+        tier = ownership.service_bind_tier(
+            r'"E:\Other\foo.exe"',
+            "FooSvc",
+            r"E:\Apps\Foo\fake_app.exe",
+            r"E:\Apps\Foo",
+            500.0,
+            100.0,
+            10.0,
+        )
+        self.assertEqual(tier, "")
+
+
 if __name__ == "__main__":
     unittest.main()

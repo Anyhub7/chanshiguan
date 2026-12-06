@@ -730,6 +730,55 @@ class Dashboard:
             "清理与压缩在启动时及每满 200 条写入后自动执行。"
         )
 
+        self._section("伴生服务")
+        self._hint(
+            "有些应用会通过 Windows 服务（父进程 services.exe）拉起自己的后台进程。"
+            "手动启动的服务不会自己起来，一定是某个应用拉起来的；这些服务没有窗口、也不在应用目录里，"
+            "常规判定抓不到。开启后铲屎官把它们归入拉起它的应用，应用退出时用正规停止指令关闭。"
+        )
+        self._hint(
+            "能不能纳管：只接收“手动启动”的服务，系统目录、安全组件与用户排除名单一律跳过。"
+            "归给谁：服务程序与应用在同一安装根最可信，其次同一厂商目录，最后才看启动时间窗口；"
+            "同时符合多个应用就放弃绑定，宁可不清理也不误绑。"
+        )
+        self.service_mode_var = tk.StringVar(value=self.cfg.service_companion_mode)
+        self.window_var = tk.StringVar(value=str(int(self.cfg.service_bind_window_seconds)))
+        svc_box = tk.Frame(self.config_inner, bg=CARD2)
+        svc_box.pack(fill="x", pady=(8, 4), ipady=8)
+        mode_row = tk.Frame(svc_box, bg=CARD2)
+        mode_row.pack(fill="x", padx=14, pady=3)
+        tk.Label(
+            mode_row, text="模式", bg=CARD2, fg=MUTED, font=font(9), width=7, anchor="w"
+        ).pack(side="left")
+        for value, label in (("off", "关闭"), ("suggest", "仅提示"), ("auto", "自动纳管")):
+            tk.Radiobutton(
+                mode_row,
+                text=label,
+                variable=self.service_mode_var,
+                value=value,
+                bg=CARD2,
+                fg=TEXT,
+                selectcolor=CARD,
+                activebackground=CARD2,
+                activeforeground=TEXT,
+                font=font(9),
+                bd=0,
+                highlightthickness=0,
+            ).pack(side="left", padx=(0, 12))
+        self._field(
+            svc_box,
+            "时间窗口",
+            self.window_var,
+            "秒；服务与该应用启动相差多少秒内视为伴生，默认 10",
+        )
+        btn_row = tk.Frame(svc_box, bg=CARD2)
+        btn_row.pack(fill="x", padx=14, pady=(8, 2))
+        self._button(btn_row, "保存设置", self._apply_settings, accent=True).pack(side="left")
+        self._hint(
+            "共用名单在 config.json 的 service_exclusions 里，填服务名或路径，支持通配符；"
+            "被多个程序共用的服务建议排除。"
+        )
+
         self._hint("修改配置文件后点「重新加载」生效；监护中的组会用新配置重新扫描。")
 
     def _section(self, title: str) -> None:
@@ -875,13 +924,20 @@ class Dashboard:
         try:
             trim = int(self.trim_var.get().strip() or "0")
             maxlog = int(self.maxlog_var.get().strip() or "0")
+            window = int(self.window_var.get().strip() or "10")
         except ValueError:
             messagebox.showwarning(
-                "数值不正确", "空闲回收填整数秒，日志上限填整数 MB。", parent=self.root
+                "数值不正确",
+                "空闲回收填整数秒，日志上限填整数 MB，时间窗口填整数秒。",
+                parent=self.root,
             )
             return
-        if trim < 0 or maxlog < 0:
-            messagebox.showwarning("数值不正确", "两个数值都不能是负数。", parent=self.root)
+        if trim < 0 or maxlog < 0 or window < 1:
+            messagebox.showwarning(
+                "数值不正确",
+                "空闲回收与日志上限不能是负数，时间窗口至少 1 秒。",
+                parent=self.root,
+            )
             return
         try:
             fresh = Config.load(self.config_path)
@@ -890,6 +946,8 @@ class Dashboard:
             return
         fresh.idle_trim_seconds = trim
         fresh.max_log_mb = maxlog
+        fresh.service_companion_mode = self.service_mode_var.get() or "off"
+        fresh.service_bind_window_seconds = float(window)
         try:
             fresh.save(self.config_path)
         except Exception as exc:
@@ -910,7 +968,9 @@ class Dashboard:
         self._start_engine()
         self._render_config()
         self._append_log(
-            f"设置已保存：空闲回收 {trim or '关闭'}，日志上限 {maxlog or '不限'} MB", "info"
+            f"设置已保存：空闲回收 {trim or '关闭'}，日志上限 {maxlog or '不限'} MB，"
+            f"伴生服务 {self.service_mode_var.get()}（窗口 {window}s）",
+            "info",
         )
 
     def reload_config(self) -> None:

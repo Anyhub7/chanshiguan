@@ -176,6 +176,28 @@ powershell -ExecutionPolicy Bypass -File scripts\run_as_admin.ps1
 
 关键安全点：终止进程时 `terminate_process` 会**独立重读一次创建时间**再动手，因此即使缓存出现偏差，也不可能杀错进程。
 
+### 4.7 伴生服务（1.7.0）
+
+有些应用会把功能放进 Windows 服务里：启动时由 `services.exe` 拉起一个服务进程，退出时却忘了停掉，服务就一直留在系统里。这类进程有三个特点：父进程是 `services.exe`（父子关系早就丢了）、没有可见窗口（建不了组）、往往也不在主程序目录下（目录同源也抓不到）。
+
+但手动（`manual`）启动的服务不会自己跑起来，一定是某个东西拉起了它。所以铲屎官对它们单独走一条判定链：
+
+**闸 1 —— 能不能管**（`ownership.service_guard`）：启动类型必须是“手动”；程序不能落在 `C:\Windows`、Defender 目录；服务名或路径不能命中硬保护关键词（Defender、SecurityHealth、BITS、Windows Search、FlexNet、ClickToRun 等）；不能命中用户的 `service_exclusions`。`C:\Windows` 下的手动服务占绝大多数，这一条等于把系统自带服务整体排除在外。
+
+**闸 2 —— 归给谁**（`ownership.service_bind_tier`），按可信度从高到低：
+
+| 依据 | 条件 | 是否看时间 |
+| --- | --- | --- |
+| `same_root` | 服务程序与主程序在同一安装根（含多级子目录） | 不看 |
+| `same_vendor` | 两边的“厂商目录词”一致（如 `C:\ProgramData\Nutstore` 对 `C:\Program Files\Nutstore`） | 不看 |
+| `window` | 服务首次出现时刻与主程序启动时刻相差在 `service_bind_window_seconds` 内 | 看 |
+
+取命中的最高一档；**同一档命中两个及以上应用组就放弃绑定**（记 `service_ambiguous`），宁可不清理也不误绑。
+
+清理时不是 `terminate`，而是通过 `ControlService(SERVICE_CONTROL_STOP)` 发送正规停止指令并等待 `service_stop_grace_seconds`：直接强杀会被服务的“故障恢复”策略判成崩溃并自动重启，反而清不干净。只有开启 `service_force_stop` 才会在停止超时后降级强杀，默认关闭。
+
+成本控制：服务宿主进程（`services.exe` 的直接子进程）在常规归属判定里被整体跳过；只有当陪伴进程里**出现了新的服务 PID**时才枚举一次服务表（`EnumServicesStatusExW`，实测 1.3 ms / 114 条），然后每条新候选查一次详情（约 1 ms）。没有新服务时这一段完全不执行；`psutil.win_service_iter()` 那种逐条枚举（241 ms）在运行期一次都不用。
+
 ## 五、配置
 
 配置文件默认 `data/config.json`，首次运行自动生成。界面“功能配置”页提供“打开配置文件”；**修改后点“重新加载”或重启生效。** 升级打包（`scripts/build_exe.ps1`）会先把 `data` 备份再还原，配置与历史日志不会因为换版本丢失。
@@ -200,6 +222,11 @@ powershell -ExecutionPolicy Bypass -File scripts\run_as_admin.ps1
 | `app_exclusions` | `[]` | 组内独立排除：`{app, process, note}`，命中的成员留在组内但不清理 |
 | `app_children` | 2 条示例 | **日常维护用**：`{app, children, dir, enabled, note}`，通常只写应用名和子进程名 |
 | `manual_rules` | 空 | **高级写法**：`{id, main_name, main_path, target_name, target_path, enabled, note}`，与 `app_children` 合并生效 |
+| `service_companion_mode` | `auto` | 伴生服务：`off` 不处理 / `suggest` 只记日志 / `auto` 自动纳管并在应用退出时正规停止 |
+| `service_bind_window_seconds` | `10.0` | 时间窗口档位：服务与该应用启动相差多少秒内视为伴生 |
+| `service_stop_grace_seconds` | `2.0` | 发送停止指令后等待服务真正停下的秒数 |
+| `service_force_stop` | `false` | 停止超时后是否降级强杀；默认否（强杀会触发服务自动重启） |
+| `service_exclusions` | `[]` | 伴生服务排除名单，填服务名或路径，支持通配符；被多个程序共用的服务建议加进来 |
 
 ### 应用子进程（推荐）
 
@@ -320,7 +347,7 @@ powershell -ExecutionPolicy Bypass -File scripts\run_as_admin.ps1
 
 1. **跨进程注入、独立全局服务**：进程既不是应用子进程，又不在应用目录下，也无规则绑定，则无法判定归属，不会自动清理（日志标记为不监护）。这是设计边界，用 `app_children` 补一条规则即可。
 2. **受保护进程**：即使管理员权限，个别系统级进程也无法结束，日志记录 `access_denied`，不阻塞其他清理。
-3. **计划任务/Windows 服务**：由服务控制管理器拉起的进程不受本工具托管。
+3. **伴生服务的边界**：只处理“手动启动 + 非系统目录 + 非保护名单”的服务，且必须能判定归属（同一安装根 / 同一厂商目录 / 启动时间窗口）。共用服务（如多个程序都依赖的驱动服务）建议加进 `service_exclusions`；同时符合两个应用的会主动放弃绑定（记 `service_ambiguous`）。非手动启动（自动/禁用）的服务一律不碰。
 4. **不处理窗口内提示**：向残留进程发 `WM_CLOSE` 时，如果它弹了“是否保存”对话框，会在超时后被强制结束。默认只在主进程已退出后清理残留，一般无窗口。
 5. **多用户会话**：按当前会话可见的进程工作，不跨登录会话。
 6. **只监护有窗口的应用**：启动后完全隐藏、始终没有可见窗口的程序不会被建组；托盘程序重新显示窗口时会补建组。
@@ -337,7 +364,8 @@ chanshiguan/
 │  ├─ humanize.py          # 事件 → 中文白话日志
 │  ├─ cli.py               # 命令行入口
 │  ├─ engine.py            # 监护引擎（扫描、归属、清理）
-│  ├─ ownership.py         # 归属判定纯函数
+│  ├─ ownership.py         # 归属判定纯函数（含伴生服务两道闸）
+│  ├─ services.py          # Windows 服务枚举/详情/正规停止（Win32）
 │  ├─ models.py            # 数据模型
 │  ├─ paths.py             # 数据目录解析（exe 同级 data，含旧目录迁移）
 │  ├─ config.py            # 配置
@@ -374,7 +402,7 @@ chanshiguan/
 & .\scripts\acceptance.ps1
 ```
 
-当前结果：单元测试 83 项全部通过；端到端 32 项中 31 项通过，1 项（管理员权限）因执行环境为普通权限标记为“受限”，可在管理员环境复核。详见 `docs/验收报告.md`。
+当前结果：单元测试 109 项全部通过；端到端 38 项中 36 项通过，1 项（AC-13 管理员权限）因执行环境为普通权限标记为“受限”，1 项（AC-32 固定安装目录与计划任务）**不通过**——本机安装目录仍是 1.6.2，尚未执行管理员覆盖安装，配置缺少新增的 5 个伴生服务字段；在管理员 PowerShell 执行 `scripts\install.ps1` 后即可复核通过。详见 `docs/验收报告.md`。
 
 ## 九、许可
 

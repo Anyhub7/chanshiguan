@@ -588,6 +588,145 @@ def scenario_install_root() -> None:
         stop_agent(agent)
 
 
+def scenario_service_rules() -> None:
+    """S25：伴生服务的真实接口与护栏（不依赖管理员权限）。"""
+    from chanshiguan import ownership
+    from chanshiguan.services import (
+        exe_from_binpath,
+        running_service_pids,
+        service_detail,
+        stop_service,
+    )
+
+    t0 = time.perf_counter()
+    running = running_service_pids()
+    enum_ms = (time.perf_counter() - t0) * 1000
+    record(
+        "AC-33 服务表批量枚举开销",
+        "枚举全机运行中服务耗时 < 10 ms，能拿到 pid→服务名映射",
+        len(running) >= 10 and enum_ms < 10.0,
+        f"运行中服务 {len(running)} 条，批量枚举 {enum_ms:.2f} ms",
+    )
+
+    # 真实服务上的护栏行为：Defender 是自动启动（不该纳管），BITS 是手动
+    # 但属于硬保护名单（用 pid 0 构造，不触碰真实服务）。
+    def start_type_of(name: str) -> str:
+        info = service_detail(name)
+        return info.start_type if info else ""
+
+    defender = start_type_of("WinDefend")
+    bits = "bits"
+    guard_defender = ownership.service_guard("WinDefend", r"E:\Apps\Foo\MsMpEng.exe", defender, [])
+    guard_bits = ownership.service_guard(bits, r"E:\Apps\Foo\bits.exe", "manual", [])
+    record(
+        "AC-34 服务身份护栏",
+        "自动启动的服务、命中保护关键词的服务都不纳管；手动 + 普通目录的服务才放行",
+        (not guard_defender[0] and guard_defender[1] == "not_manual")
+        and (not guard_bits[0] and guard_bits[1].startswith("protected:"))
+        and ownership.service_guard("FooSvc", r"E:\Apps\Foo\foo.exe", "manual", [])[0],
+        f"WinDefend（真实启动类型 {defender or '未知'}）→ {guard_defender}；"
+        f"BITS→ {guard_bits}；普通手动服务 → 放行",
+    )
+
+    gone = stop_service("ChanshiguanNoSuchService")
+    record(
+        "AC-35 停止接口的缺失处理",
+        "对不存在的服务调用正规停止接口返回 service_gone，不抛异常",
+        gone == "service_gone",
+        f"stop_service(ChanshiguanNoSuchService) = {gone}",
+    )
+
+    parsed = exe_from_binpath(
+        r'"C:\Program Files\Everything\Everything.exe" -svc -instance "hermes-http"'
+    )
+    record(
+        "AC-36 服务命令行解析",
+        "带引号且带参数的服务命令行能取出正确的 exe 路径",
+        parsed == r"C:\Program Files\Everything\Everything.exe",
+        f"解析结果 {parsed}",
+    )
+
+
+def scenario_service_companion() -> None:
+    """S26：伴生服务纳管与正规停止（引擎级，注入服务表，不需要真服务）。"""
+    from unittest import mock
+
+    from chanshiguan.config import Config
+    from chanshiguan.engine import Engine
+    from chanshiguan.models import ProcessInfo
+    from chanshiguan.services import ServiceInfo
+    from chanshiguan.store import EventStore
+
+    data = prepare("s26")
+    cfg = Config.default()
+    cfg.scope_paths = [r"E:\Apps"]
+    cfg.adopt_existing_on_start = True
+    cfg.cleanup_delay_seconds = 1.0
+    store = EventStore(str(data / "events.db"))
+    engine = Engine(cfg, store, window_provider=lambda: None)
+
+    def proc(pid, ppid, name, path, ct):
+        return ProcessInfo(pid=pid, ppid=ppid, name=name, exe=path, create_time=ct, cmdline=(path,))
+
+    cmd = proc(500, 1, "cmd.exe", r"C:\Windows\System32\cmd.exe", 90.0)
+    services_exe = proc(800, 4, "services.exe", r"C:\Windows\System32\services.exe", 1.0)
+    app = proc(1000, 500, "fake_app.exe", r"E:\Apps\Foo\fake_app.exe", 100.0)
+    svc = proc(1200, 800, "foo_svc.exe", r"E:\Apps\Foo\svc\foo_svc.exe", 100.3)
+
+    stops: list[str] = []
+    detail = ServiceInfo(
+        name="FooSvc",
+        display_name="Foo Service",
+        binpath=r'"E:\Apps\Foo\svc\foo_svc.exe" -svc',
+        start_type="manual",
+        status="running",
+        pid=1200,
+    )
+
+    def scan(procs, now, running):
+        with mock.patch("chanshiguan.engine.iter_processes", return_value=procs), \
+             mock.patch("chanshiguan.engine.services.running_service_pids", return_value=running), \
+             mock.patch("chanshiguan.engine.services.service_detail", return_value=detail), \
+             mock.patch(
+                 "chanshiguan.engine.services.stop_service",
+                 side_effect=lambda name, grace: stops.append(name) or "service_stopped",
+             ), \
+             mock.patch(
+                 "chanshiguan.engine.terminate_process",
+                 side_effect=lambda pid, ct, ms: "terminated",
+             ):
+            engine.scan_once(now=now)
+
+    try:
+        scan([cmd, services_exe, app], 100.0, {})
+        scan([cmd, services_exe, app, svc], 100.5, {1200: "FooSvc"})
+        state = engine.snapshot_state()
+        members = {m["pid"]: m for m in state[0]["members"]} if state else {}
+        captured = 1200 in members and members[1200]["basis"] == "service"
+        named = members.get(1200, {}).get("service_name") == "FooSvc"
+        record(
+            "AC-37 伴生服务纳管",
+            "服务宿主进程以 service 依据入组，并记录服务名；不按目录/父子依据混入",
+            captured and named,
+            f"成员依据={members.get(1200, {}).get('basis')}，服务名={members.get(1200, {}).get('service_name')}，"
+            f"日志 {[r['result'] for r in store.by_event('service_captured', limit=20)]}",
+        )
+
+        # 主进程退出 -> 延迟后清理，必须走正规停止
+        scan([cmd, services_exe, svc], 101.0, {1200: "FooSvc"})
+        scan([cmd, services_exe, svc], 103.0, {1200: "FooSvc"})
+        results = [r for r in store.by_event("cleanup_result", limit=50) if r["pid"] == 1200]
+        ok = bool(results) and results[0]["result"] == "service_stopped" and stops == ["FooSvc"]
+        record(
+            "AC-38 伴生服务正规停止",
+            "成员是运行中的服务时调用 stop_service，结果码为 service_stopped，不走 terminate",
+            ok,
+            f"清理结果 {[r['result'] for r in results]}，stop_service 调用 {stops}",
+        )
+    finally:
+        store.close()
+
+
 def scenario_memory() -> None:
     """S22：带界面的实例长时间空载，内存与句柄不增长（无泄露）。"""
     data = prepare("s22")
@@ -1543,6 +1682,8 @@ def main() -> int:
         ("S22 长跑内存", scenario_memory),
         ("S23 界面日志与资源设置", scenario_gui_settings),
         ("S24 固定安装目录与计划任务", scenario_install_layout),
+        ("S25 伴生服务接口与护栏", scenario_service_rules),
+        ("S26 伴生服务纳管与停止", scenario_service_companion),
     ]
     for title, func in scenarios:
         print(f"\n--- {title} ---")

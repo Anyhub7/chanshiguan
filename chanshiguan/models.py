@@ -93,6 +93,8 @@ class Member:
     last_seen: float
     rule_id: str = ""
     cmdline: tuple[str, ...] = ()
+    # 伴生服务成员：Windows 服务名，清理时用于 ControlService 正规停止
+    service_name: str = ""
 
 
 @dataclass
