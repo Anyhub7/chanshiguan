@@ -30,17 +30,17 @@ class ConfigTest(unittest.TestCase):
         self.assertTrue(cfg.require_admin)
         self.assertTrue(cfg.adopt_existing_on_start)  # 默认接管启动前已在运行的应用
         self.assertTrue(cfg.only_interactive_apps)
-        self.assertEqual(len(cfg.manual_rules), 2)
-        self.assertTrue(all(rule.enabled for rule in cfg.manual_rules))
+        self.assertEqual(len(cfg.app_children), 2)
+        self.assertTrue(all(rule.enabled for rule in cfg.app_children))
+        self.assertEqual(cfg.manual_rules, [])
 
     def test_default_rules_separate_two_installations(self):
-        """两个同名守护进程必须按目录区分，不能互相误杀。"""
+        """两个同名守护进程必须按主目录区分，不能互相误杀。"""
         from chanshiguan import ownership
 
-        rules = {rule.id: rule for rule in Config.default().manual_rules}
-        yuanhang = rules["ths-yuanhang-hxdaemon"]
-        hexin = rules["ths-hexin-hxdaemon"]
-
+        rules = {rule.id: rule for rule in Config.default().effective_rules()}
+        yuanhang = rules["children-1-hxdaemonprocess.exe"]
+        hexin = rules["children-2-hxdaemonprocess.exe"]
         c_root = r"C:\同花顺远航版\bin\happ.exe"
         c_target = r"C:\同花顺远航版\bin\hxdaemonprocess\hxdaemonprocess.exe"
         d_root = r"D:\Program Files\同花顺软件\同花顺\同花顺\hexin.exe"
@@ -116,7 +116,7 @@ class ConfigTest(unittest.TestCase):
         self.assertEqual(loaded.app_children[0].dir, "")
 
     def test_app_children_expands_to_rules(self):
-        """一条 app_children 展开成多条规则，且 dir 会拼成目录通配。"""
+        """一条 app_children 展开成多条规则；填主目录即可覆盖其下所有层级。"""
         from chanshiguan import ownership
 
         cfg = Config()
@@ -124,7 +124,7 @@ class ConfigTest(unittest.TestCase):
             AppChildren(
                 app="hexin.exe",
                 children=["hexinhelper.exe", "updater.exe"],
-                dir=r"D:\Program Files\同花顺软件\同花顺\同花顺",
+                dir=r"D:\Program Files\同花顺软件",
             )
         ]
         rules = {r.target_name: r for r in cfg.effective_rules()}
@@ -132,14 +132,30 @@ class ConfigTest(unittest.TestCase):
 
         rule = rules["hexinhelper.exe"]
         self.assertEqual(rule.main_name, "hexin.exe")
-        self.assertEqual(rule.main_path, r"D:\Program Files\同花顺软件\同花顺\同花顺\*")
+        self.assertEqual(rule.main_path, r"D:\Program Files\同花顺软件\*")
 
         root = r"D:\Program Files\同花顺软件\同花顺\同花顺\hexin.exe"
-        target = _proc(r"D:\Program Files\同花顺软件\同花顺\同花顺\hexinhelper.exe")
+        # 主目录下三四级子目录里的进程也算
+        target = _proc(r"D:\Program Files\同花顺软件\同花顺\同花顺\bin\hexinhelper.exe")
         other = _proc(r"C:\同花顺远航版\bin\hexinhelper.exe")
         self.assertTrue(ownership.rule_matches_main(rule, "hexin.exe", root))
         self.assertTrue(ownership.rule_matches_target(rule, target))
         self.assertFalse(ownership.rule_matches_target(rule, other))
+
+    def test_app_children_dir_accepts_exe_path(self):
+        """dir 直接填主程序 exe 路径也能用，自动取所在目录。"""
+        cfg = Config()
+        cfg.app_children = [
+            AppChildren(
+                app="hexin.exe",
+                children=["hexinhelper.exe"],
+                dir=r"D:\Program Files\同花顺软件\同花顺\同花顺\hexin.exe",
+            )
+        ]
+        rule = cfg.effective_rules()[0]
+        self.assertEqual(
+            rule.main_path, r"D:\Program Files\同花顺软件\同花顺\同花顺\*"
+        )
 
     def test_app_children_without_dir_matches_by_name(self):
         from chanshiguan import ownership
@@ -152,6 +168,40 @@ class ConfigTest(unittest.TestCase):
             ownership.rule_matches_main(rule, "foo.exe", r"C:\Anywhere\foo.exe")
         )
         self.assertTrue(ownership.rule_matches_target(rule, _proc(r"D:\Else\bar.exe")))
+
+    def test_app_children_without_dir_requires_same_install_root(self):
+        """不填目录时，靠"与主程序同一安装根"区分两套同款软件。"""
+        from chanshiguan import ownership
+
+        cfg = Config()
+        cfg.app_children = [AppChildren(app="hexin.exe", children=["hexinhelper.exe"])]
+        rule = cfg.effective_rules()[0]
+
+        c_root = r"C:\同花顺远航版\bin\hexin.exe"
+        c_target = _proc(r"C:\同花顺远航版\bin\x\hexinhelper.exe")
+        d_target = _proc(r"D:\Program Files\同花顺软件\同花顺\hexinhelper.exe")
+        self.assertTrue(ownership.rule_matches_target(rule, c_target, c_root))
+        self.assertFalse(ownership.rule_matches_target(rule, d_target, c_root))
+
+        d_root = r"D:\Program Files\同花顺软件\同花顺\同花顺\hexin.exe"
+        self.assertTrue(ownership.rule_matches_target(rule, d_target, d_root))
+        self.assertFalse(ownership.rule_matches_target(rule, c_target, d_root))
+
+    def test_install_root_refuses_container_dirs(self):
+        """exe 直接躺在 Program Files 下时无法判定安装根，退回按名匹配。"""
+        from chanshiguan import ownership
+
+        self.assertEqual(ownership.install_root(r"C:\Program Files\hexin.exe"), "")
+        self.assertEqual(
+            ownership.install_root(r"C:\同花顺远航版\bin\hexin.exe"),
+            r"c:\同花顺远航版",
+        )
+        self.assertEqual(
+            ownership.install_root(
+                r"D:\Program Files\同花顺软件\同花顺\同花顺\hexin.exe"
+            ),
+            r"d:\program files\同花顺软件\同花顺",
+        )
 
     def test_disabled_or_empty_app_children_is_ignored(self):
         cfg = Config()

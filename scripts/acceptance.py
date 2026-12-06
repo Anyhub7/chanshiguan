@@ -511,6 +511,129 @@ def scenario_app_children() -> None:
         stop_agent(agent)
 
 
+def scenario_install_root() -> None:
+    """S21：不填目录时按「同一安装根」绑定，两套同名软件互不干扰。"""
+    data = prepare("s21")
+    cfg = write_config(
+        data,
+        app_children=[
+            {
+                "app": "fake_suite_app.py",
+                "children": ["fake_suite_daemon.py"],
+                "note": "验收：只写名字，靠安装根自动区分两套装法",
+            }
+        ],
+    )
+    agent = start_agent(data, cfg)
+    procs: list[subprocess.Popen] = []
+    try:
+        wait_for(lambda: bool(events(data, "agent_start")), 15)
+
+        def start_suite(tag: str) -> tuple[int, int]:
+            app_rec = data / f"{tag}_app.json"
+            daemon_rec = data / f"{tag}_daemon.json"
+            app = start_script(
+                FIXTURES / f"install{tag}" / "bin" / "fake_suite_app.py",
+                "--record",
+                str(app_rec),
+            )
+            procs.append(app)
+            app_pid = wait_json(app_rec)["pid"]
+            wait_for(lambda: bool(events(data, "group_created", app_pid)), 15)
+            daemon = start_script(
+                FIXTURES / f"install{tag}" / "plugin" / "fake_suite_daemon.py",
+                "--record",
+                str(daemon_rec),
+            )
+            procs.append(daemon)
+            return app_pid, wait_json(daemon_rec)["pid"]
+
+        c_app_pid, c_daemon_pid = start_suite("C")
+        d_app_pid, d_daemon_pid = start_suite("D")
+
+        def joined_rule(pid: int) -> bool:
+            return any(
+                e["basis"] == "rule" for e in events(data, "member_joined", pid)
+            )
+
+        c_bound = wait_for(lambda: joined_rule(c_daemon_pid), 15)
+        d_bound = wait_for(lambda: joined_rule(d_daemon_pid), 15)
+        c_gids = {e["gid"] for e in events(data, "member_joined", c_daemon_pid)}
+        d_gids = {e["gid"] for e in events(data, "member_joined", d_daemon_pid)}
+        isolated = bool(c_gids) and bool(d_gids) and not (c_gids & d_gids)
+        record(
+            "AC-28 安装根自动判定",
+            "不填目录时，只把同一安装根下的同名进程绑进组，两套装法互不牵连",
+            c_bound and d_bound and isolated,
+            f"C 盘样本主进程 {c_app_pid}→守护 {c_daemon_pid} 绑定={c_bound}（组 {sorted(c_gids)}）；"
+            f"D 盘样本主进程 {d_app_pid}→守护 {d_daemon_pid} 绑定={d_bound}（组 {sorted(d_gids)}）；"
+            f"分组互斥={isolated}",
+        )
+
+        c_app = procs[0]
+        c_app.terminate()
+        c_app.wait(timeout=10)
+        c_cleaned = wait_for(lambda: not alive(c_daemon_pid), 15)
+        d_intact = alive(d_daemon_pid) and alive(d_app_pid)
+        record(
+            "AC-29 安装根隔离清理",
+            "只清理同安装根的残留进程，另一套同名软件不受影响",
+            c_cleaned and d_intact,
+            f"C 守护 {c_daemon_pid} 已清理={c_cleaned}；"
+            f"D 守护 {d_daemon_pid} 存活={alive(d_daemon_pid)}，D 主进程存活={alive(d_app_pid)}",
+        )
+    finally:
+        for proc in procs:
+            kill_quiet(proc)
+        stop_agent(agent)
+
+
+def scenario_memory() -> None:
+    """S22：带界面的实例长时间空载，内存与句柄不增长（无泄露）。"""
+    data = prepare("s22")
+    cfg = write_config(data)
+    log = open(data / "gui.log", "w", encoding="utf-8")
+    proc = subprocess.Popen(
+        [
+            str(BASE_PY),
+            "-m",
+            "chanshiguan.gui",
+            "--allow-non-admin",
+            "--data-dir",
+            str(data),
+            "--config",
+            str(cfg),
+        ],
+        cwd=str(PROJECT),
+        env=child_env(),
+        stdout=log,
+        stderr=log,
+    )
+    try:
+        time.sleep(25)  # 预热：解释器、Tk、托盘加载完成后才是稳态
+        target = psutil.Process(proc.pid)
+        samples: list[tuple[float, int]] = []
+        for _ in range(6):
+            info = target.memory_info()
+            samples.append((info.rss / 1024 / 1024, target.num_handles()))
+            time.sleep(15)
+        rss = [s[0] for s in samples]
+        handles = [s[1] for s in samples]
+        growth = rss[-1] - rss[0]
+        spread = max(rss) - min(rss)
+        handle_delta = max(handles) - min(handles)
+        record(
+            "AC-30 长跑无内存泄露",
+            "界面实例空载 90 秒，工作集与句柄数不随运行时间增长",
+            growth < 4.0 and spread < 8.0 and handle_delta <= 8,
+            f"RSS {rss[0]:.1f} → {rss[-1]:.1f} MB（区间跨度 {spread:.1f}），"
+            f"句柄 {handles[0]} → {handles[-1]}（波动 {handle_delta}）",
+        )
+    finally:
+        kill_quiet(proc)
+        log.close()
+
+
 def scenario_global_exclusion() -> None:
     """S4：全局排除不建组、不清理。"""
     data = prepare("s4")
@@ -1323,6 +1446,8 @@ def main() -> int:
         ("S18 附属窗口进程清理", scenario_windowed_child),
         ("S19 数据目录位置", scenario_data_dir),
         ("S20 应用子进程规则", scenario_app_children),
+        ("S21 安装根自动判定", scenario_install_root),
+        ("S22 长跑内存", scenario_memory),
     ]
     for title, func in scenarios:
         print(f"\n--- {title} ---")

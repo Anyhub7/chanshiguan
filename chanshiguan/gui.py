@@ -32,6 +32,7 @@ from .winutil import (
     is_admin,
     relaunch_as_admin,
     release_single_instance,
+    trim_working_set,
 )
 
 BG = "#0f1115"
@@ -93,6 +94,7 @@ class Dashboard:
         self.records: list[tuple[str, str, str, str]] = []
         self.filter = "important"
         self._has_placeholder = False
+        self._render_dirty = False
 
         self.engine: Engine | None = None
         self.engine_thread: threading.Thread | None = None
@@ -100,6 +102,7 @@ class Dashboard:
         self._quitting = False
         self._cleaned = 0
         self._groups_seen = 0
+        self._last_trim = time.time()
         self.tray = None
 
         self.root = tk.Tk()
@@ -480,7 +483,8 @@ class Dashboard:
         self.records.append((clock, text, level, category))
         if len(self.records) > LOG_LIMIT:
             self.records = self.records[-LOG_LIMIT:]
-            self._render_logs()
+            # 环形缓冲满了以后不再逐条全量重绘，交给调用方合并成一次。
+            self._render_dirty = True
             return
         if not self._match_filter(level, category):
             return
@@ -645,8 +649,9 @@ class Dashboard:
 
         self._section("应用子进程")
         self._hint(
-            "某个软件退出时，把它的辅助进程一起清掉。只填应用名和子进程名即可；"
-            "只有同名软件装了两份（例如 C 盘远航版、D 盘同花顺）时才需要填目录。"
+            "某个软件退出时，把它的辅助进程一起清掉。只填应用名和子进程名即可，"
+            "程序会自动按「同一安装目录」判断归属；装了两份（如 C 盘远航版、D 盘同花顺）"
+            "时再各填一个主目录做区分。"
         )
         if not self.cfg.app_children:
             self._hint("暂无规则，可在下方添加")
@@ -662,7 +667,12 @@ class Dashboard:
         self._field(
             editor, "子进程", self.child_names_var, "多个用逗号分隔，例如 hexinhelper.exe, updater.exe"
         )
-        self._field(editor, "目录", self.child_dir_var, "可选，同名软件装两份时才填；留空表示同名即匹配")
+        self._field(
+            editor,
+            "主目录",
+            self.child_dir_var,
+            "可选，填程序主目录或 exe 路径，其下各级子目录都算；留空自动按同一安装目录判断",
+        )
         row = tk.Frame(editor, bg=CARD2)
         row.pack(fill="x", padx=14, pady=(8, 2))
         self._button(row, "添加规则", self._add_app_children, accent=True).pack(side="left")
@@ -721,7 +731,11 @@ class Dashboard:
         )
         if spec.dir:
             tk.Label(
-                row, text=spec.dir, bg=CARD, fg=MUTED, font=font(8), anchor="w"
+                row, text=f"主目录 {spec.dir}", bg=CARD, fg=MUTED, font=font(8), anchor="w"
+            ).pack(side="left")
+        else:
+            tk.Label(
+                row, text="自动按安装目录", bg=CARD, fg=MUTED, font=font(8), anchor="w"
             ).pack(side="left")
         self._button(row, "删除", lambda i=index: self._delete_app_children(i)).pack(
             side="right"
@@ -957,13 +971,31 @@ class Dashboard:
                 if str(event.get("result")) in ("graceful", "terminated", "killed"):
                     self._cleaned += 1
                     self.stat_cleaned.configure(text=f"{self._cleaned} 个")
+        if self._render_dirty:
+            self._render_dirty = False
+            self._render_logs()
         self.root.after(120, self._drain_events)
 
     def _tick(self) -> None:
         if self._quitting:
             return
         self._refresh_groups()
+        self._maybe_trim()
         self.root.after(1000, self._tick)
+
+    def _maybe_trim(self) -> None:
+        """收在托盘且长时间无操作时，把工作集交还系统，压低驻留内存。"""
+        seconds = int(self.cfg.idle_trim_seconds or 0)
+        if seconds <= 0:
+            return
+        if self.root.winfo_viewable():
+            self._last_trim = time.time()
+            return
+        if time.time() - self._last_trim < seconds:
+            return
+        self._last_trim = time.time()
+        if trim_working_set():
+            self._append_log("空闲中，已把工作集交还系统", "muted")
 
     # ---------------------------------------------------------------- 生命周期
 

@@ -49,13 +49,91 @@ def rule_matches_main(rule: ManualRule, root_name: str, root_path: str) -> bool:
     )
 
 
-def rule_matches_target(rule: ManualRule, info: ProcessInfo) -> bool:
-    return _entry_matches(
+#: 这些目录是"容器"而不是产品安装根，向上合并会波及整个盘，必须停住。
+_CONTAINER_DIRS = {
+    "program files",
+    "program files (x86)",
+    "programdata",
+    "appdata",
+    "local",
+    "locallow",
+    "roaming",
+    "users",
+    "windows",
+    "windowsapps",
+    "desktop",
+    "documents",
+    "downloads",
+}
+
+
+def install_root(path: str) -> str:
+    """从入口路径推导安装根目录，用于"同一套软件"的粗判定。
+
+    规则：先看入口所在目录的上一层；如果上一层是容器目录（Program Files、
+    AppData、用户目录、盘根等），说明入口本身就装在容器下，则退回入口所在
+    目录。这样 ``...\\同花顺远航版\\bin\\hexin.exe`` 得到 ``...\\同花顺远航版``。
+
+    若连入口所在目录都是容器（例如 exe 直接放在 ``Program Files`` 下），
+    说明无法判定安装根，返回空串，调用方退化为"只按名称匹配"。
+    """
+    if not path:
+        return ""
+    normalized = norm_path(path)
+    if "\\" not in normalized:
+        return ""
+    directory = normalized.rsplit("\\", 1)[0]
+    if "\\" not in directory:
+        return ""
+    parent = directory.rsplit("\\", 1)[0]
+
+    def _usable(candidate: str) -> str:
+        leaf = candidate.rsplit("\\", 1)[-1].strip().lower()
+        if leaf in _CONTAINER_DIRS or is_drive_root(candidate):
+            return ""
+        depth = len([p for p in candidate.split("\\") if p])
+        if depth < MIN_ROOT_DEPTH:
+            return ""
+        return candidate
+
+    if not parent or is_drive_root(parent):
+        return _usable(directory)
+    leaf = parent.rsplit("\\", 1)[-1].strip().lower()
+    if leaf in _CONTAINER_DIRS:
+        return _usable(directory)
+    root = _usable(parent)
+    return root or _usable(directory)
+
+
+def same_install_root(target_path: str, root_path: str) -> bool:
+    """目标进程是否与主程序落在同一个安装根下。"""
+    root = install_root(root_path)
+    if not root:
+        return True
+    return is_within(target_path, root)
+
+
+def rule_matches_target(
+    rule: ManualRule,
+    info: ProcessInfo,
+    root_path: str = "",
+) -> bool:
+    """规则是否命中该进程。
+
+    ``rule.target_path`` 为空（即用户只写了子进程名、没写目录）时，退化为
+    "名称命中 + 与主程序同一安装根"，这样两套装在不同盘的同名软件不会互绑。
+    主程序路径未知时不做同根限制。
+    """
+    if not _entry_matches(
         info.name,
         info.effective_path or info.exe,
         rule.target_name,
         rule.target_path,
-    )
+    ):
+        return False
+    if rule.target_path or not root_path:
+        return True
+    return same_install_root(info.effective_path or info.exe, root_path)
 
 
 def is_self(info: ProcessInfo, self_pid: int, self_create_time: float) -> bool:

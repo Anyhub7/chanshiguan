@@ -100,7 +100,7 @@ powershell -ExecutionPolicy Bypass -File scripts\run_as_admin.ps1
 - **实时概览**：正在监护几个应用、共关联多少进程、今天清理了多少；
 - **工作日志**：'开始监护「X」 · PID 1234'、'「X」主进程已退出，即将清理残留'、'清理「X」· 已正常关闭'，按 重要/全部/清理/异常 过滤，可导出 CSV、可清空视图；
 - **进程视图**：当前在册的进程树（应用 → 成员进程 → PID → 归属依据）；
-- **功能配置**：展示当前生效配置；**应用子进程**区块可直接添加、停用、删除规则（应用名 + 子进程名，可选目录），保存后立即生效；高级规则仍可“打开配置文件”编辑；
+- **功能配置**：展示当前生效配置；**应用子进程**区块可直接添加、停用、删除规则（应用名 + 子进程名 + 可选主目录），保存后立即生效；高级规则仍可“打开配置文件”编辑；
 - **关于**：版本、单进程说明、“关闭窗口不退出”的提示。
 
 关闭窗口 = 隐藏到托盘；真正退出请在托盘菜单选“退出”。
@@ -168,13 +168,14 @@ powershell -ExecutionPolicy Bypass -File scripts\run_as_admin.ps1
 | `cleanup_delay_seconds` | `2.0` | 主进程退出后的清理延迟 |
 | `graceful_timeout_ms` | `600` | 优雅关闭等待时间 |
 | `scan_interval_ms` | `1500` | 扫描间隔（毫秒）。调小响应更快但更耗 CPU，调大更省电 |
+| `idle_trim_seconds` | `600` | 界面收进托盘后每隔多少秒回收工作集；`0` 关闭 |
 | `bind_rules_after_main_exit` | `true` | 主进程退出后、清理前的窗口期内，是否继续用手动规则绑定新进程 |
 | `launcher_whitelist` | 见文件 | 不作为组根的启动器/外壳进程 |
 | `protected_processes` | 见文件 | 系统进程，永不建组、永不清理 |
 | `global_exclusions` | `explorer.exe`、`dwm.exe` | 用户可编辑的全局排除，支持通配符 |
 | `app_exclusions` | `[]` | 组内独立排除：`{app, process, note}`，命中的成员留在组内但不清理 |
-| `app_children` | 1 条示例 | **日常维护用**：`{app, children, dir, enabled, note}`，只写应用名和子进程名即可 |
-| `manual_rules` | 2 条启用规则 | **高级写法**：`{id, main_name, main_path, target_name, target_path, enabled, note}`，与 `app_children` 合并生效 |
+| `app_children` | 2 条示例 | **日常维护用**：`{app, children, dir, enabled, note}`，通常只写应用名和子进程名 |
+| `manual_rules` | 空 | **高级写法**：`{id, main_name, main_path, target_name, target_path, enabled, note}`，与 `app_children` 合并生效 |
 
 ### 应用子进程（推荐）
 
@@ -191,26 +192,34 @@ powershell -ExecutionPolicy Bypass -File scripts\run_as_admin.ps1
 
 就这样，两个字段。含义：`hexin.exe` 启动后，`hexinhelper.exe` 和 `updater.exe` 都算它的成员；`hexin.exe` 退出时一起清理。
 
+`dir` 留空时，铲屎官按「与主程序同一安装根」判断归属：子进程装在 `bin`、`plugin`、`升级` 等任意层级子目录里都能认出来，两套同名软件（C 盘远航版 + D 盘同花顺）也不会互相误绑。
+
 | 字段 | 必填 | 说明 |
 | --- | --- | --- |
 | `app` | 是 | 主程序名，支持 `*` 通配（`hexin*.exe`）。写进程名或入口文件名都行 |
 | `children` | 是 | 子进程名列表，支持 `*` 通配 |
-| `dir` | 否 | 只有同一款软件装了两份（如 C 盘远航版 + D 盘同花顺）才需要填；填了之后主程序和子进程都必须在该目录下 |
+| `dir` | 否 | **程序主目录**：填到安装根即可，其下各级子目录都算；也可直接填主程序 exe 路径，会自动取所在目录 |
 | `enabled` | 否 | 默认 `true` |
 | `note` | 否 | 备注，只用于展示 |
 
-**界面里也能改**：功能配置页 → 应用子进程 → 填应用名、子进程（逗号分隔）、目录（可空）→ 添加规则。每行可停用或删除，保存后立即生效，不用重启。配置文件仍然是唯一事实来源。
+**界面里也能改**：功能配置页 → 应用子进程 → 填应用名、子进程（逗号分隔）、主目录（可空）→ 添加规则。每行可停用或删除，保存后立即生效，不用重启。配置文件仍然是唯一事实来源。
 
-只有下面这些情况才需要 `dir`：
+同一款软件装了两份时，各写一条、各填主目录：
 
 ```json
 "app_children": [
-  { "app": "happ.exe", "children": ["hxdaemonprocess.exe"], "dir": "C:\\同花顺远航版\\bin" },
-  { "app": "hexin.exe", "children": ["hxdaemonprocess.exe"], "dir": "D:\\Program Files\\同花顺软件\\同花顺\\同花顺" }
+  { "app": "happ.exe", "children": ["hxdaemonprocess.exe"], "dir": "C:\\同花顺远航版" },
+  { "app": "hexin.exe", "children": ["hexinhelper.exe", "hxdaemonprocess.exe"], "dir": "D:\\Program Files\\同花顺软件" }
 ]
 ```
 
-两份软件各带一个同名的 `hxdaemonprocess.exe`，不填目录就会互相误伤，填了就各自隔离。
+只填到「同花顺软件」这一级即可，不用管 `hexinhelper.exe` 实际藏在第几层子目录。
+
+自动判定安装根的规则（`dir` 留空时生效）：
+
+1. 取主程序所在目录的上一层作为安装根；
+2. 若上一层是容器目录（`Program Files`、`Program Files (x86)`、`ProgramData`、`AppData`、`Users`、`Windows`、盘符根等），则退回主程序所在目录；
+3. 若连主程序所在目录都是容器（exe 直接放在 `Program Files` 下），判定为「无法确定安装根」，退化为只按名称匹配。
 
 ### 高级关联规则
 | `log_retention_days` | `30` | 日志保留天数 |
@@ -253,10 +262,15 @@ powershell -ExecutionPolicy Bypass -File scripts\run_as_admin.ps1
 | --- | --- | --- |
 | 单轮扫描（含枚举、判定、落库、定时重建） | 中位 0.6–1.4 ms，峰值 4.5 ms（有进程启停的轮次），占空比约 0.04–0.10% | ≤ 20 ms / 1.5% |
 | CPU（按单核算，持续采样） | 平均 0.00–0.39%，峰值 3.10% | 平均 ≤ 3% |
-| 内存（私有工作集） | 平均 25.4–26.1 MB | ≤ 150 MB |
+| 内存（带界面稳态工作集） | 46–49 MB | ≤ 150 MB |
+| 内存（托盘静默、已回收工作集） | 6–9 MB | — |
 | 子进程数 | 0 | 0 |
 
 峰值出现在"系统里刚好有新进程启动"的轮次：那一轮要多做一次 `Toolhelp` 快照（约 4.6 ms）来取新进程的父 pid 与进程名。
+
+**内存会不会一直涨？** 不会。带界面的实例连续运行 12 分钟（含 11 次应用启停、173 条事件），工作集 45.6 → 46.5 MB，句柄 273 → 275，线程 9–11；另有一台运行 1.77 小时的实例，3 分钟内工作集稳定在 62.8 MB、句柄 367 零变化。都属于"启动后爬到平台"，没有随时间的单调增长。
+
+**还能更低**：界面收进托盘后，每 `idle_trim_seconds`（默认 600 秒）把工作集交还系统一次，实测静默时工作集可落到 6–9 MB；再次打开界面时按需换页，只有几十毫秒的差异。不需要这个行为就把 `idle_trim_seconds` 设为 `0`。
 
 进程枚举各档实测对比（同机、约 200 个进程）：
 
@@ -318,11 +332,14 @@ chanshiguan/
 # 端到端验收（真实启动/关闭进程，自动生成 docs/验收报告.md）
 .\.venv\Scripts\python.exe scripts\acceptance.py
 
+# 长跑资源探针（默认 12 分钟，可加 --trim 600 观察空闲回收）
+.\.venv\Scripts\python.exe scripts\mem_probe.py --minutes 12
+
 # 一键执行以上两项
 & .\scripts\acceptance.ps1
 ```
 
-当前结果：单元测试 75 项全部通过；端到端 27 项中 26 项通过，1 项（管理员权限）因执行环境为普通权限标记为“受限”，可在管理员环境复核。详见 `docs/验收报告.md`。
+当前结果：单元测试 78 项全部通过；端到端 30 项中 29 项通过，1 项（管理员权限）因执行环境为普通权限标记为“受限”，可在管理员环境复核。详见 `docs/验收报告.md`。
 
 ## 九、许可
 

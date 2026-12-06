@@ -519,7 +519,7 @@ class Engine:
                     continue
                 if not ownership.rule_matches_main(rule, group.root_name, group.root_exe):
                     continue
-                if not ownership.rule_matches_target(rule, info):
+                if not ownership.rule_matches_target(rule, info, group.root_exe):
                     continue
                 self._join(group, info, "rule", now, rule_id=rule.id)
                 return True
@@ -874,7 +874,7 @@ class Engine:
                     continue
                 if not ownership.rule_matches_main(rule, group.root_name, group.root_exe):
                     continue
-                if not ownership.rule_matches_target(rule, info):
+                if not ownership.rule_matches_target(rule, info, group.root_exe):
                     continue
                 self._join(group, info, "rule", now, rule_id=rule.id)
                 break

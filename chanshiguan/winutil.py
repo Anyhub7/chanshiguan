@@ -612,6 +612,24 @@ def visible_window_pids() -> set[int]:
     return result
 
 
+def trim_working_set() -> bool:
+    """把本进程的工作集交还系统，降低驻留内存。
+
+    只影响铲屎官自身，不创建进程、不触碰其他程序。托盘静默一段时间后调用；
+    之后再次打开界面会按需重新读入页面，代价是几次软缺页，可忽略。
+    """
+    try:
+        psapi = ctypes.WinDLL("psapi", use_last_error=True)
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32.GetCurrentProcess.restype = wintypes.HANDLE
+        handle = kernel32.GetCurrentProcess()
+        psapi.EmptyWorkingSet.argtypes = [wintypes.HANDLE]
+        psapi.EmptyWorkingSet.restype = wintypes.BOOL
+        return bool(psapi.EmptyWorkingSet(handle))
+    except Exception:  # pragma: no cover - 非 Windows 或 API 不可用
+        return False
+
+
 def graceful_close(pid: int, timeout_ms: int) -> bool:
     """向进程的顶层窗口发送 WM_CLOSE，等待其自行退出。
 

@@ -89,12 +89,22 @@ def _as_bool(value: Any, default: bool) -> bool:
 
 
 def _directory_pattern(directory: str) -> str:
-    """把目录转成 glob：``D:\\App`` → ``D:\\App\\*``；已含通配符则原样保留。"""
-    directory = directory.strip().rstrip("\\/")
+    """把"程序主目录"转成匹配模式，覆盖其下所有子目录。
+
+    - ``D:\\Apps\\同花顺``   -> ``D:\\Apps\\同花顺\\*``（含 1~N 级子目录）
+    - ``D:\\Apps\\同花顺\\hexin.exe`` -> 先取所在目录再同上
+    - 已含通配符 -> 原样保留
+    """
+    directory = directory.strip().strip('"')
     if not directory:
         return ""
     if "*" in directory or "?" in directory:
         return directory
+    if directory.lower().endswith((".exe", ".com", ".bat", ".cmd")):
+        directory = os.path.dirname(directory)
+    directory = directory.rstrip("\\/")
+    if not directory:
+        return ""
     return directory + "\\*"
 
 
@@ -105,7 +115,8 @@ class AppChildren:
     这是给日常维护准备的最简写法，只关心三件事：
     - ``app``：主程序名（支持通配符）
     - ``children``：属于它的子进程名列表（支持通配符）
-    - ``dir``：可选，只在"两份同款软件装在不同目录"时才需要填
+    - ``dir``：可选。填"程序主目录"即可（也可直接填主程序 exe 路径），
+      其下所有层级的子目录都算；留空时按"与主程序同一安装根"自动判定
 
     内部会被展开成若干条 :class:`ManualRule`，判定与清理逻辑完全复用。
     """
@@ -215,6 +226,9 @@ class Config:
     # --- 日志 ---
     log_retention_days: int = 30
     keep_closed_groups: int = 50
+    # --- 资源占用 ---
+    # 界面收在托盘期间，每隔这么多秒把工作集交还系统一次；0 表示不回收。
+    idle_trim_seconds: int = 600
     # --- 展示 ---
     show_console_log: bool = True
 
@@ -314,36 +328,22 @@ class Config:
     def default(cls) -> "Config":
         cfg = cls()
         # 最简写法示范：主程序退出时，这些辅助进程一起走。
-        # 带 dir 是为了和另一份同款软件区分；只有一份时 dir 可以留空。
+        # 两台同款软件装在不同盘时，各写一条并填"程序主目录"即可区分；
+        # 只装一份时 dir 可以留空（留空按"与主程序同一安装根"自动判定）。
         cfg.app_children = [
             AppChildren(
+                app="happ.exe",
+                children=["hxdaemonprocess.exe"],
+                dir=r"C:\同花顺远航版",
+                enabled=True,
+                note="同花顺远航版（C 盘）守护进程，跟随主程序退出",
+            ),
+            AppChildren(
                 app="hexin.exe",
-                children=["hexinhelper.exe"],
-                dir=r"D:\Program Files\同花顺软件\同花顺\同花顺",
+                children=["hexinhelper.exe", "hxdaemonprocess.exe"],
+                dir=r"D:\Program Files\同花顺软件",
                 enabled=True,
                 note="同花顺（D 盘）辅助进程，跟随主程序退出",
-            )
-        ]
-        # 两台同花顺各自带一个同名守护进程，靠目录区分，不能只按进程名匹配，
-        # 否则 C 盘远航版退出时会把 D 盘同花顺的守护进程一起杀掉。
-        cfg.manual_rules = [
-            ManualRule(
-                id="ths-yuanhang-hxdaemon",
-                main_name="",
-                main_path=r"C:\同花顺远航版\bin\*",
-                target_name="hxdaemonprocess.exe",
-                target_path=r"C:\同花顺远航版\bin\hxdaemonprocess\*",
-                enabled=True,
-                note="同花顺远航版（C 盘）守护进程，仅匹配 C 盘目录",
-            ),
-            ManualRule(
-                id="ths-hexin-hxdaemon",
-                main_name="",
-                main_path=r"D:\Program Files\同花顺软件\*",
-                target_name="hxdaemonprocess.exe",
-                target_path=r"D:\Program Files\同花顺软件\同花顺\同花顺\hxdaemonprocess\*",
-                enabled=True,
-                note="同花顺（D 盘）守护进程，仅匹配 D 盘目录",
             ),
         ]
         return cfg
