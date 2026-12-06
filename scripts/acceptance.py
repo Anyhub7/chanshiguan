@@ -922,6 +922,56 @@ def scenario_adopt_existing() -> None:
         stop_agent(agent)
 
 
+def scenario_same_instance() -> None:
+    """S16：同一入口与命令行的另一个实例，不能被上一个实例牵连清理。"""
+    data = prepare("s16")
+    cfg = write_config(data)
+    agent = start_agent(data, cfg)
+    app = None
+    twin = None
+    shared = data / "instance.json"
+    try:
+        wait_for(lambda: bool(events(data, "agent_start")), 15)
+        app = start_script(FIXTURES / "appA" / "fake_app.py", "--record", str(shared))
+        info = wait_json(shared)
+        wait_for(lambda: bool(events(data, "group_created", info["main"])), 15)
+
+        # 第二个实例：入口、命令行与被监护实例完全相同（用户又开一份）
+        twin = start_script(FIXTURES / "appA" / "fake_app.py", "--record", str(shared))
+        twin_pid = twin.pid
+        wait_for(lambda: len(events(data, "group_created")) >= 2, 15)
+
+        joins = [e for e in events(data, "member_joined") if e["pid"] == twin_pid]
+        bound = any(e["basis"] == "dir" for e in joins)
+        record(
+            "AC-21 同类实例免绑",
+            "同一入口与同一命令行的第二个实例，不会被并入前一个实例的进程组",
+            not bound,
+            f"第二个实例 {twin_pid} 入组依据 {[e['basis'] for e in joins] or '未入组'}",
+        )
+
+        app.terminate()
+        app.wait(timeout=10)
+        wait_for(lambda: bool(events(data, "group_closed")), 15)
+        record(
+            "AC-22 同类实例免清理",
+            "前一个实例退出并清理残留后，同类第二个实例仍然存活",
+            alive(twin_pid),
+            f"第二个实例 {twin_pid} 存活={alive(twin_pid)}",
+        )
+    finally:
+        kill_quiet(app)
+        kill_quiet(twin)
+        # 第二个实例拉起的子进程不属于任何被监护的组，手动清干净
+        try:
+            payload = json.loads(shared.read_text(encoding="utf-8"))
+            for pid in payload.get("children", []):
+                kill_pid(pid)
+        except Exception:
+            pass
+        stop_agent(agent)
+
+
 def scenario_autostart() -> None:
     """S15：开机自启（登录即启动、最高权限）配置能力。"""
     install = PROJECT / "scripts" / "install_autostart.ps1"
@@ -1071,6 +1121,7 @@ def main() -> int:
         ("S13 单实例", scenario_single_instance),
         ("S14 启动即接管", scenario_adopt_existing),
         ("S15 开机自启", scenario_autostart),
+        ("S16 同类实例免牵连", scenario_same_instance),
     ]
     for title, func in scenarios:
         print(f"\n--- {title} ---")

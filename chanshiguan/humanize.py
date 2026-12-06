@@ -28,6 +28,8 @@ SKIP_REASONS = {
     "app_excluded": "在组内排除名单中",
     "protected:protected": "系统保护进程",
     "protected:global_exclusion": "全局排除",
+    "same_name_instance": "是同类程序的另一个实例，不当作残留",
+    "has_window": "有可见窗口，你可能正在使用",
 }
 
 BASIS = {"root": "主进程", "tree": "父子进程", "dir": "同目录", "rule": "手动规则"}
@@ -45,6 +47,8 @@ SKIP_NOTES = {
     "drive_root": "盘符根目录",
     "too_shallow": "目录层级过浅",
     "empty_root": "根目录为空",
+    "has_window": "有可见窗口，你可能正在使用",
+    "interpreter_root": "入口是解释器安装目录",
 }
 
 

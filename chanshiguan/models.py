@@ -92,6 +92,7 @@ class Member:
     joined_at: float
     last_seen: float
     rule_id: str = ""
+    cmdline: tuple[str, ...] = ()
 
 
 @dataclass
@@ -108,6 +109,11 @@ class Group:
     members: dict[int, Member] = field(default_factory=dict)
     main_exited_at: float | None = None
     cleanup_deadline: float | None = None
+    # 目录同源判定是否对本组生效。解释器安装目录这类"一个目录下装着无数
+    # 互不相关程序"的根目录会被关闭，避免误把别的程序当成残留。
+    dir_origin_enabled: bool = True
+    dir_origin_note: str = ""
+    root_cmdline: tuple[str, ...] = ()
 
     @property
     def root_present(self) -> bool:

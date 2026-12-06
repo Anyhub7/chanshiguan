@@ -130,11 +130,26 @@ def dir_origin_match(
     info: ProcessInfo,
     root_dir: str,
     max_depth: int,
+    root_path: str = "",
+    root_cmdline: tuple[str, ...] = (),
 ) -> tuple[bool, int]:
-    """候选进程是否与根目录同源，返回 (是否命中, 相对层级)。"""
+    """候选进程是否与根目录同源，返回 (是否命中, 相对层级)。
+
+    ``root_path`` 与 ``root_cmdline`` 都给出时，**入口与命令行完全相同**的
+    进程会被排除：那说明它是同一个程序的另一个独立实例（用户又开了一个
+    窗口/又启动了一个常驻小工具），不属于上一个实例启动的附属进程，绝不
+    能当作它的残留清理。不同入口（例如同一解释器跑的另一个脚本）不受影响。
+    """
     usable, _ = root_dir_usable(root_dir)
     if not usable:
         return False, 999
+    if root_path and root_cmdline:
+        entry = info.effective_path or info.exe
+        if (
+            entry.lower() == root_path.lower()
+            and tuple(info.cmdline) == tuple(root_cmdline)
+        ):
+            return False, 999
     app_dir = info.app_dir
     if not app_dir:
         return False, 999

@@ -27,7 +27,12 @@ from .models import (
     ProcessInfo,
 )
 from .store import EventStore
-from .winutil import iter_processes, terminate_process, visible_window_pids
+from .winutil import (
+    SCRIPT_HOSTS,
+    iter_processes,
+    terminate_process,
+    visible_window_pids,
+)
 
 EventCallback = Callable[[dict[str, Any]], None]
 
@@ -44,6 +49,7 @@ LOGGED_SKIP_REASONS = {
     "out_of_scope",
     "no_path",
     "no_window",
+    "has_window",
 }
 
 
@@ -143,7 +149,7 @@ class Engine:
             self._handover_launcher_groups(snapshot, now)
             self._advance_liveness(snapshot, now)
             self._collect_members(snapshot, now, visible)
-            self._run_due_cleanup(snapshot, now)
+            self._run_due_cleanup(snapshot, now, visible)
             self._prune_closed()
             self._prune_stale(snapshot)
 
@@ -471,10 +477,16 @@ class Engine:
         for group in self.groups.values():
             if group.status == GROUP_CLOSED:
                 continue
+            if not group.dir_origin_enabled:
+                continue
             if group.root_pid == info.pid:
                 continue
             matched, depth = ownership.dir_origin_match(
-                info, group.root_dir, self.cfg.directory_origin_max_depth
+                info,
+                group.root_dir,
+                self.cfg.directory_origin_max_depth,
+                group.root_exe,
+                group.root_cmdline,
             )
             if not matched:
                 continue
@@ -534,6 +546,7 @@ class Engine:
             joined_at=now,
             last_seen=now,
             rule_id=rule_id,
+            cmdline=info.cmdline,
         )
         self.pid_index[info.pid] = group.gid
         self.known[info.pid] = info.create_time
@@ -559,6 +572,7 @@ class Engine:
             root_exe=info.effective_path or info.exe,
             root_dir=info.app_dir,
             create_time=info.create_time,
+            root_cmdline=info.cmdline,
         )
         group.members[info.pid] = Member(
             pid=info.pid,
@@ -568,6 +582,7 @@ class Engine:
             basis=BASIS_ROOT,
             joined_at=now,
             last_seen=now,
+            cmdline=info.cmdline,
         )
         self.groups[gid] = group
         self.pid_index[info.pid] = gid
@@ -585,6 +600,8 @@ class Engine:
         )
         usable, why = ownership.root_dir_usable(group.root_dir)
         if not usable:
+            group.dir_origin_enabled = False
+            group.dir_origin_note = why
             self.log(
                 "note",
                 gid=gid,
@@ -594,6 +611,31 @@ class Engine:
                 result="disabled",
                 detail=f"同源判定对本组不生效：{why}",
             )
+        elif self._is_bare_interpreter(info):
+            # 形如 `python -m xxx` / `python -c "..."`：拿不到脚本路径时，
+            # 入口目录就是解释器安装目录（如 D:\Program Files\Python），
+            # 这个目录下的一切同名/异名程序都互不相关，必须禁用同源判定，
+            # 否则会把系统里其他 Python 程序当成残留一并清理。
+            group.dir_origin_enabled = False
+            group.dir_origin_note = "interpreter_root"
+            self.log(
+                "note",
+                gid=gid,
+                pid=info.pid,
+                name=info.name,
+                basis="dir",
+                result="disabled",
+                detail="同源判定对本组不生效：入口是解释器安装目录（未能确定脚本路径）",
+            )
+
+    @staticmethod
+    def _is_bare_interpreter(info: ProcessInfo) -> bool:
+        """入口仍是解释器本体，说明没能定位到真正的脚本文件。"""
+        if (info.effective_path or info.exe) != info.exe:
+            return False
+        low = (info.name or "").lower()
+        stem = low[:-4] if low.endswith(".exe") else low
+        return any(stem.startswith(host) for host in SCRIPT_HOSTS)
 
     def _note_skip(self, info: ProcessInfo, reason: str) -> None:
         if reason not in LOGGED_SKIP_REASONS:
@@ -610,21 +652,33 @@ class Engine:
             result=reason,
         )
 
+    def _forget(self, pid: int) -> None:
+        """把被豁免清理的进程放回"未判定"状态，下一轮重新评估归属。"""
+        self.known.pop(pid, None)
+        self._evaluated.pop(pid, None)
+        self.pid_index.pop(pid, None)
+
     # ---------------------------------------------------------------- 清理
 
-    def _run_due_cleanup(self, snapshot: dict[int, ProcessInfo], now: float) -> None:
+    def _run_due_cleanup(
+        self,
+        snapshot: dict[int, ProcessInfo],
+        now: float,
+        visible: set[int] | None = None,
+    ) -> None:
         for group in list(self.groups.values()):
             if group.status != GROUP_PENDING:
                 continue
             if group.cleanup_deadline is not None and now < group.cleanup_deadline:
                 continue
-            self._cleanup_group(group, snapshot, now)
+            self._cleanup_group(group, snapshot, now, visible)
 
     def _cleanup_group(
         self,
         group: Group,
         snapshot: dict[int, ProcessInfo],
         now: float,
+        visible: set[int] | None = None,
     ) -> None:
         self.log(
             "cleanup_start",
@@ -637,7 +691,7 @@ class Engine:
         )
 
         # 直接复用本轮快照，不再二次全量枚举（少一次整表扫描）
-        self._final_collect(group, snapshot, now)
+        self._final_collect(group, snapshot, now, visible)
 
         ordered = sorted(
             group.members.values(), key=lambda m: m.create_time, reverse=True
@@ -656,6 +710,36 @@ class Engine:
                     basis=member.basis,
                     result="already_gone",
                 )
+                continue
+            if (
+                member.exe.lower() == group.root_exe.lower()
+                and member.cmdline
+                and tuple(member.cmdline) == tuple(group.root_cmdline)
+            ):
+                # 入口与命令行都完全相同：这是同一个程序的另一个独立实例
+                self.log(
+                    "cleanup_skip",
+                    gid=group.gid,
+                    pid=member.pid,
+                    name=member.name,
+                    path=member.exe,
+                    basis=member.basis,
+                    result="same_name_instance",
+                )
+                self._forget(member.pid)
+                continue
+            if visible is not None and member.pid in visible:
+                # 有可见窗口，说明用户正开着它，绝不能替用户关掉
+                self.log(
+                    "cleanup_skip",
+                    gid=group.gid,
+                    pid=member.pid,
+                    name=member.name,
+                    path=member.exe,
+                    basis=member.basis,
+                    result="has_window",
+                )
+                self._forget(member.pid)
                 continue
             if self._is_self_instance(info):
                 self.log(
@@ -734,8 +818,14 @@ class Engine:
         group: Group,
         snapshot: dict[int, ProcessInfo],
         now: float,
+        visible: set[int] | None = None,
     ) -> None:
-        """主进程已退出后，把窗口期内新出现的归属进程并入本组。"""
+        """主进程已退出后，把窗口期内新出现的归属进程并入本组。
+
+        这里只收拢"确实属于本应用"的进程：同名进程一律跳过（那是同类应用的
+        另一个实例，多半是用户在主进程退出后又开了一个新窗口），有可见窗口的
+        进程也跳过（用户正开着它）。
+        """
         for info in snapshot.values():
             if info.pid in self.pid_index or info.pid == self.self_pid:
                 continue
@@ -753,11 +843,18 @@ class Engine:
                 self._join(group, info, "tree", now)
                 continue
 
-            if self.cfg.enable_directory_same_origin:
+            if self.cfg.enable_directory_same_origin and group.dir_origin_enabled:
                 matched, _depth = ownership.dir_origin_match(
-                    info, group.root_dir, self.cfg.directory_origin_max_depth
+                    info,
+                    group.root_dir,
+                    self.cfg.directory_origin_max_depth,
+                    group.root_exe,
+                    group.root_cmdline,
                 )
                 if matched:
+                    if visible is not None and info.pid in visible:
+                        self._note_skip(info, "has_window")
+                        continue
                     self._join(group, info, "dir", now)
                     continue
 
@@ -808,6 +905,8 @@ class Engine:
                         "root_name": group.root_name,
                         "root_exe": group.root_exe,
                         "root_dir": group.root_dir,
+                        "dir_origin_enabled": group.dir_origin_enabled,
+                        "dir_origin_note": group.dir_origin_note,
                         "created": time.strftime(
                             "%H:%M:%S", time.localtime(group.create_time)
                         ),

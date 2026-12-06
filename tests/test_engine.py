@@ -320,5 +320,95 @@ class EngineScenarioTest(unittest.TestCase):
         self.assertEqual(engine.active_group_count(), 1)
 
 
+    # ------------------------------------------------------------ 场景 7 防误杀
+
+    def test_same_name_instance_never_bound_by_directory(self):
+        """同目录同名的另一个实例，不能被当作本应用的残留。"""
+        app = make(1000, 500, "browser.exe", r"E:\Apps\Foo\browser.exe", 100.0)
+        sibling = make(1200, 9999, "browser.exe", r"E:\Apps\Foo\browser.exe", 100.2)
+
+        self.scan([CMD, app, sibling], 100.0)
+
+        state = self.engine.snapshot_state()
+        app_group = [g for g in state if g["root_pid"] == 1000][0]
+        self.assertEqual([m["pid"] for m in app_group["members"]], [1000])
+        # 新实例自成一组，不受上一个实例牵制
+        self.assertTrue(any(g["root_pid"] == 1200 for g in state))
+
+    def test_same_name_with_different_command_line_is_still_cleaned(self):
+        """同名但命令行不同（如浏览器渲染进程）仍是残留，必须清理。"""
+        app = make(1000, 500, "chrome.exe", r"E:\Apps\Foo\chrome.exe", 100.0)
+        child = ProcessInfo(
+            pid=1001,
+            ppid=1000,
+            name="chrome.exe",
+            exe=r"E:\Apps\Foo\chrome.exe",
+            create_time=100.5,
+            cmdline=(r"E:\Apps\Foo\chrome.exe", "--type=renderer"),
+        )
+
+        self.scan([CMD, app, child], 100.0)
+        self.assertEqual(len(self.engine.snapshot_state()[0]["members"]), 2)
+
+        self.scan([CMD, child], 101.0)
+        with mock.patch(
+            "chanshiguan.engine.terminate_process", return_value="terminated"
+        ) as term:
+            self.scan([CMD, child], 103.0)
+
+        term.assert_called_once()
+        self.assertEqual(term.call_args.args[0], 1001)
+
+    def test_member_with_visible_window_is_not_cleaned(self):
+        """残留进程若正开着窗口（用户在用），一律不清理。"""
+        visible: set[int] = set()
+        engine = Engine(self.cfg, self.store, window_provider=lambda: visible)
+        app = make(1000, 500, "fake_app.exe", r"E:\Apps\Foo\fake_app.exe", 100.0)
+        child = make(1001, 1000, "fake_child.exe", r"E:\Apps\Foo\fake_child.exe", 100.5)
+
+        visible.add(1000)  # 主程序先有窗口，才会建组
+        with mock.patch(
+            "chanshiguan.engine.iter_processes", return_value=[CMD, app, child]
+        ):
+            engine.scan_once(now=100.0)
+
+        visible.add(1001)  # 子进程有自己的窗口，用户正开着
+        with mock.patch("chanshiguan.engine.iter_processes", return_value=[CMD, child]):
+            engine.scan_once(now=101.0)
+        with mock.patch("chanshiguan.engine.terminate_process") as term:
+            with mock.patch(
+                "chanshiguan.engine.iter_processes", return_value=[CMD, child]
+            ):
+                engine.scan_once(now=103.0)
+
+        term.assert_not_called()
+        skips = self.events("cleanup_skip")
+        self.assertTrue(any(row["result"] == "has_window" for row in skips))
+
+    def test_bare_interpreter_root_disables_directory_origin(self):
+        """`python -m xxx` 这类入口是解释器安装目录，不能按目录收拢。"""
+        self.cfg.scope_paths = [r"D:\Program Files\Python"]
+        interpreter = ProcessInfo(
+            pid=1300,
+            ppid=1,
+            name="python.exe",
+            exe=r"D:\Program Files\Python\python.exe",
+            create_time=100.0,
+            cmdline=(r"D:\Program Files\Python\python.exe", "-m", "http.server"),
+        )
+        unrelated = make(
+            1301, 9999, "pip.exe", r"D:\Program Files\Python\Scripts\pip.exe", 100.2
+        )
+
+        self.scan([CMD, interpreter, unrelated], 100.0)
+
+        state = self.engine.snapshot_state()
+        group = [g for g in state if g["root_pid"] == 1300][0]
+        self.assertFalse(group["dir_origin_enabled"])
+        self.assertEqual([m["pid"] for m in group["members"]], [1300])
+        notes = self.events("note")
+        self.assertTrue(any(row["result"] == "disabled" for row in notes))
+
+
 if __name__ == "__main__":
     unittest.main()
