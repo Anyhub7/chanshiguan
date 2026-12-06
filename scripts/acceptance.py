@@ -678,6 +678,55 @@ def scenario_gui_settings() -> None:
         app.quit()
 
 
+def scenario_install_layout() -> None:
+    """S24：固定安装目录、计划任务指向该目录、配置字段齐全可原地升级。"""
+    target = Path(r"D:\Program Files\铲屎官")
+    exe = target / "铲屎官.exe"
+    cfg = target / "data" / "config.json"
+
+    if not exe.exists():
+        record(
+            "AC-32 固定安装目录与计划任务",
+            "安装到 D:\\Program Files\\铲屎官；计划任务指向该目录且最高权限；配置升级只补字段不覆盖用户值",
+            False,
+            f"未找到 {exe}（尚未执行 scripts\\install.ps1）",
+            status="受限",
+        )
+        return
+
+    import tempfile
+
+    from chanshiguan.config import upgrade_config_file
+
+    query = subprocess.run(
+        ["schtasks", "/query", "/TN", "铲屎官", "/XML"],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+    )
+    xml = query.stdout or ""
+    points_here = str(exe).lower() in xml.lower()
+    highest = "HighestAvailable" in xml
+
+    added: list[str] = []
+    fields_ok = False
+    if cfg.exists():
+        with tempfile.TemporaryDirectory() as tmp:
+            copy = Path(tmp) / "config.json"
+            shutil.copy2(cfg, copy)
+            _, added = upgrade_config_file(str(copy))
+            fields_ok = not added
+
+    record(
+        "AC-32 固定安装目录与计划任务",
+        "安装到 D:\\Program Files\\铲屎官；计划任务指向该目录且最高权限；配置升级只补字段不覆盖用户值",
+        points_here and highest and fields_ok,
+        f"exe 存在=True；任务指向该目录={points_here}；最高权限={highest}；"
+        f"配置字段齐全={fields_ok}（缺 {len(added)} 项）",
+    )
+
+
 def scenario_global_exclusion() -> None:
     """S4：全局排除不建组、不清理。"""
     data = prepare("s4")
@@ -1493,6 +1542,7 @@ def main() -> int:
         ("S21 安装根自动判定", scenario_install_root),
         ("S22 长跑内存", scenario_memory),
         ("S23 界面日志与资源设置", scenario_gui_settings),
+        ("S24 固定安装目录与计划任务", scenario_install_layout),
     ]
     for title, func in scenarios:
         print(f"\n--- {title} ---")

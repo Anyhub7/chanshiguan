@@ -212,6 +212,61 @@ class ConfigTest(unittest.TestCase):
         ]
         self.assertEqual(cfg.effective_rules(), [])
 
+    def test_upgrade_config_keeps_user_values(self):
+        """升级只补新增字段：用户改过的值、列表规则、未知键都保留。"""
+        from chanshiguan.config import upgrade_config_file
+
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "config.json")
+            user = {
+                "scan_interval_ms": 5000,
+                "idle_trim_seconds": 30,
+                "app_children": [],
+                "my_custom_key": {"keep": True},
+            }
+            with open(path, "w", encoding="utf-8") as fp:
+                json.dump(user, fp, ensure_ascii=False)
+
+            changed, added = upgrade_config_file(path)
+            self.assertTrue(changed)
+            with open(path, "r", encoding="utf-8") as fp:
+                data = json.load(fp)
+
+            self.assertEqual(data["scan_interval_ms"], 5000)
+            self.assertEqual(data["idle_trim_seconds"], 30)
+            self.assertEqual(data["app_children"], [])
+            self.assertEqual(data["my_custom_key"], {"keep": True})
+            self.assertIn("max_log_mb", data)
+            self.assertIn("max_log_mb", added)
+
+    def test_upgrade_config_is_quiet_when_up_to_date(self):
+        """配置已是最新时不做无意义的重写。"""
+        from chanshiguan.config import upgrade_config_file
+
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "config.json")
+            Config.default().save(path)
+            changed, added = upgrade_config_file(path)
+            self.assertFalse(changed)
+            self.assertEqual(added, [])
+
+    def test_upgrade_config_backs_up_broken_file(self):
+        """损坏的配置先备份再重建，用户至少还能手工找回。"""
+        from chanshiguan.config import upgrade_config_file
+
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "config.json")
+            with open(path, "w", encoding="utf-8") as fp:
+                fp.write("{ this is not json")
+
+            changed, _ = upgrade_config_file(path)
+            self.assertTrue(changed)
+            broken = [n for n in os.listdir(tmp) if ".broken-" in n]
+            self.assertEqual(len(broken), 1)
+            with open(path, "r", encoding="utf-8") as fp:
+                data = json.load(fp)
+            self.assertIn("require_admin", data)
+
 
 class StoreTest(unittest.TestCase):
     def setUp(self):

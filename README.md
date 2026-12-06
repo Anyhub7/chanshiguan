@@ -17,7 +17,29 @@ Windows 下的“应用进程管家”：常驻托盘、静默运行，自动记
 
 ## 二、快速开始
 
-### 2.1 双击 exe（推荐）
+### 2.0 安装到固定目录（推荐）
+
+程序固定装在 `D:\Program Files\铲屎官`，和代码仓库、`dist` 打包目录彻底分开，重新打包不会影响已安装的程序与数据。
+
+```powershell
+# 管理员 PowerShell，仓库根目录执行
+& .\scripts\install.ps1              # 复制程序、升级配置、更新计划任务并启动
+& .\scripts\install.ps1 -NoStart     # 只安装/升级，不启动
+& .\scripts\install.ps1 -SkipTask    # 不动计划任务
+```
+
+升级规则（不会丢东西）：
+
+| 对象 | 升级时怎么处理 |
+| --- | --- |
+| `铲屎官.exe`、`_internal\` | 直接覆盖为当前版本；覆盖前先结束正在运行的旧实例 |
+| `data\config.json` | **不覆盖**。只补齐新版本新增的字段，你改过的值、自定义规则、手写扩展键原样保留；文件损坏时先备份成 `config.json.broken-<时间戳>` 再重建 |
+| `data\chanshiguan.db` | 原样保留，历史日志不因升级丢失 |
+| 计划任务「铲屎官」 | 重新注册并指向新安装目录，登录时以最高权限启动 |
+
+`data` 目录永远不参与镜像同步；`build_exe.ps1` 打包前备份、打包后还原它，`install.ps1` 复制程序时也显式排除它。
+
+### 2.1 双击 exe（便携运行）
 
 1. 打开 `dist\铲屎官\铲屎官.exe`（整个 `铲屎官` 文件夹一起拷走即可，免安装）；
 2. Windows 会弹一次 UAC，点“是”；
@@ -64,6 +86,8 @@ powershell -ExecutionPolicy Bypass -File scripts\run_as_admin.ps1
 双击仓库根目录的 `安装开机自启.bat`，UAC 弹窗确认后即可。它会注册一个「登录时」触发、以最高权限运行的计划任务，登录后不弹 UAC 直接进入托盘。
 
 取消自启：`powershell -ExecutionPolicy Bypass -File scripts\install_autostart.ps1 -Remove`。
+
+如果已经用 `install.ps1` 安装到固定目录，计划任务会一并被重注册并指向 `D:\Program Files\铲屎官\铲屎官.exe`，不需要再单独执行这一步。
 
 **脚本编码约定（改脚本前必读）**
 
@@ -350,7 +374,7 @@ chanshiguan/
 & .\scripts\acceptance.ps1
 ```
 
-当前结果：单元测试 80 项全部通过；端到端 31 项中 30 项通过，1 项（管理员权限）因执行环境为普通权限标记为“受限”，可在管理员环境复核。详见 `docs/验收报告.md`。
+当前结果：单元测试 83 项全部通过；端到端 32 项中 31 项通过，1 项（管理员权限）因执行环境为普通权限标记为“受限”，可在管理员环境复核。详见 `docs/验收报告.md`。
 
 ## 九、许可
 

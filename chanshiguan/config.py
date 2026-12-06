@@ -5,6 +5,8 @@ from __future__ import annotations
 import dataclasses
 import json
 import os
+import shutil
+import time
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -349,3 +351,73 @@ class Config:
             ),
         ]
         return cfg
+
+
+def upgrade_config_file(path: str) -> tuple[bool, list[str]]:
+    """就地升级配置文件：保留用户已有值，只补齐新增字段，保留未知键。
+
+    升级安装时调用。规则是"缺什么补什么"，绝不覆盖用户改过的值：
+    - 文件不存在：写入默认配置；
+    - 文件损坏：先备份为 ``*.broken-<时间戳>``，再重建默认配置；
+    - 已有字段：原样保留（包括列表类规则，不会被默认示范规则替换）；
+    - 新增字段：按当前版本默认值补上；
+    - 未知字段：保留，避免用户手写的扩展键被丢掉。
+
+    返回 ``(是否写入, 新增字段名列表)``。
+    """
+    template = Config.default().to_dict()
+    existing: dict[str, Any] = {}
+    rewritten_from_scratch = not os.path.exists(path)
+
+    if not rewritten_from_scratch:
+        try:
+            with open(path, "r", encoding="utf-8") as fp:
+                loaded = json.load(fp)
+            if isinstance(loaded, dict):
+                existing = loaded
+            else:
+                raise ValueError("配置根节点不是对象")
+        except (OSError, ValueError, json.JSONDecodeError):
+            backup = f"{path}.broken-{int(time.time())}"
+            try:
+                shutil.copy2(path, backup)
+            except OSError:
+                pass
+            existing = {}
+            rewritten_from_scratch = True
+
+    added = [key for key in template if key not in existing]
+    merged: dict[str, Any] = dict(existing)
+    for key, value in template.items():
+        merged.setdefault(key, value)
+
+    if not added and not rewritten_from_scratch and merged == existing:
+        return (False, [])
+
+    os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as fp:
+        json.dump(merged, fp, ensure_ascii=False, indent=2)
+    os.replace(tmp, path)
+    return (True, added)
+
+
+def _main(argv: list[str]) -> int:
+    """命令行入口：``python -m chanshiguan.config --upgrade <config.json>``。"""
+    if len(argv) >= 3 and argv[1] == "--upgrade":
+        changed, added = upgrade_config_file(argv[2])
+        if changed:
+            print(f"配置已升级：{argv[2]}")
+            if added:
+                print("新增字段：" + "、".join(added))
+        else:
+            print(f"配置无需改动：{argv[2]}")
+        return 0
+    print("用法：python -m chanshiguan.config --upgrade <config.json>")
+    return 2
+
+
+if __name__ == "__main__":  # pragma: no cover
+    import sys
+
+    raise SystemExit(_main(sys.argv))
