@@ -1,0 +1,324 @@
+"""引擎端到端逻辑单元测试（用假快照代替真实进程）。"""
+
+from __future__ import annotations
+
+import os
+import tempfile
+import unittest
+from unittest import mock
+
+from chanshiguan.config import Config, ManualRule
+from chanshiguan.engine import Engine
+from chanshiguan.models import ProcessInfo
+from chanshiguan.store import EventStore
+
+
+def make(
+    pid: int,
+    ppid: int,
+    name: str,
+    path: str,
+    create_time: float,
+) -> ProcessInfo:
+    return ProcessInfo(
+        pid=pid,
+        ppid=ppid,
+        name=name,
+        exe=path,
+        create_time=create_time,
+        cmdline=(path,),
+    )
+
+
+CMD = make(500, 1, "cmd.exe", r"C:\Windows\System32\cmd.exe", 90.0)
+
+
+class EngineScenarioTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.store = EventStore(os.path.join(self.tmp.name, "events.db"))
+        self.cfg = Config.default()
+        self.cfg.cleanup_delay_seconds = 1.0
+        self.cfg.scope_paths = [r"E:\Apps"]
+        # 假快照的创建时间远早于当前真实时间，需关闭"只接管新进程"的过滤
+        self.cfg.adopt_existing_on_start = True
+        # 单元测试用假快照，没有真实窗口；传 None 表示不做窗口过滤
+        self.engine = Engine(self.cfg, self.store, window_provider=lambda: None)
+
+    def tearDown(self):
+        self.store.close()
+        self.tmp.cleanup()
+
+    def scan(self, procs, now):
+        with mock.patch("chanshiguan.engine.iter_processes", return_value=list(procs)):
+            self.engine.scan_once(now=now)
+
+    def events(self, name):
+        return self.store.by_event(name, limit=200)
+
+    # ------------------------------------------------------------ 场景 1
+
+    def test_tree_grouping_and_cleanup(self):
+        app = make(1000, 500, "fake_app.exe", r"E:\Apps\Foo\fake_app.exe", 100.0)
+        child = make(1001, 1000, "fake_child.exe", r"E:\Apps\Foo\fake_child.exe", 100.5)
+
+        self.scan([CMD, app, child], 100.0)
+
+        self.assertEqual(self.engine.active_group_count(), 1)
+        state = self.engine.snapshot_state()
+        self.assertEqual(state[0]["root_pid"], 1000)
+        self.assertEqual(len(state[0]["members"]), 2)
+        self.assertEqual(len(self.events("group_created")), 1)
+        joined = self.events("member_joined")
+        self.assertEqual(len(joined), 1)
+        self.assertEqual(joined[0]["basis"], "tree")
+
+        # 主进程消失 -> 进入待清理，按延迟窗口等待
+        self.scan([CMD, child], 101.0)
+        self.assertEqual(len(self.events("main_exited")), 1)
+        self.assertEqual(self.engine.snapshot_state()[0]["status"], "pending_cleanup")
+
+        # 延迟未到不清理
+        with mock.patch("chanshiguan.engine.terminate_process") as term:
+            self.scan([CMD, child], 101.5)
+            term.assert_not_called()
+
+        # 延迟到期 -> 清理残留
+        with mock.patch(
+            "chanshiguan.engine.terminate_process", return_value="terminated"
+        ) as term:
+            self.scan([CMD, child], 103.0)
+        term.assert_called_once()
+        self.assertEqual(term.call_args.args[0], 1001)
+
+        results = self.events("cleanup_result")
+        self.assertEqual(len(results), 1)
+        self.assertEqual(results[0]["result"], "terminated")
+        self.assertEqual(len(self.events("group_closed")), 1)
+        self.assertEqual(self.engine.active_group_count(), 0)
+
+    # ------------------------------------------------------------ 场景 2
+
+    def test_directory_same_origin_binding(self):
+        app = make(1000, 500, "fake_app.exe", r"E:\Apps\Foo\fake_app.exe", 100.0)
+        orphan = make(
+            1100, 9999, "fake_orphan.exe", r"E:\Apps\Foo\sub\fake_orphan.exe", 100.2
+        )
+
+        self.scan([CMD, app, orphan], 100.0)
+
+        state = self.engine.snapshot_state()
+        self.assertEqual(len(state), 1)
+        members = {m["pid"]: m for m in state[0]["members"]}
+        self.assertIn(1100, members)
+        self.assertEqual(members[1100]["basis"], "dir")
+
+    def test_directory_binding_can_be_disabled(self):
+        self.cfg.enable_directory_same_origin = False
+        app = make(1000, 500, "fake_app.exe", r"E:\Apps\Foo\fake_app.exe", 100.0)
+        orphan = make(
+            1100, 9999, "fake_orphan.exe", r"E:\Apps\Foo\sub\fake_orphan.exe", 100.2
+        )
+
+        self.scan([CMD, app, orphan], 100.0)
+
+        state = self.engine.snapshot_state()
+        # 关闭同源后，orphan 自己成为一个独立进程组，而不是 app 的成员
+        self.assertEqual(len(state), 2)
+        app_group = [g for g in state if g["root_pid"] == 1000][0]
+        self.assertEqual(len(app_group["members"]), 1)
+
+    # ------------------------------------------------------------ 场景 3
+
+    def test_manual_rule_binding_and_cleanup(self):
+        self.cfg.manual_rules = [
+            ManualRule(
+                id="r1",
+                main_name="fake_app.exe",
+                target_name="fake_daemon.exe",
+                enabled=True,
+            )
+        ]
+        app = make(1000, 500, "fake_app.exe", r"E:\Apps\Foo\fake_app.exe", 100.0)
+        daemon = make(
+            1200, 8888, "fake_daemon.exe", r"E:\Apps\Other\fake_daemon.exe", 100.3
+        )
+
+        self.scan([CMD, app, daemon], 100.0)
+
+        members = {
+            m["pid"]: m for m in self.engine.snapshot_state()[0]["members"]
+        }
+        self.assertEqual(members[1200]["basis"], "rule")
+        self.assertEqual(members[1200]["rule_id"], "r1")
+
+        self.scan([CMD, daemon], 101.0)
+        with mock.patch(
+            "chanshiguan.engine.terminate_process", return_value="terminated"
+        ) as term:
+            self.scan([CMD, daemon], 103.0)
+        self.assertEqual(term.call_args.args[0], 1200)
+
+    def test_rule_binds_process_appearing_after_main_exit(self):
+        self.cfg.manual_rules = [
+            ManualRule(id="r1", main_name="fake_app.exe", target_name="fake_daemon.exe")
+        ]
+        app = make(1000, 500, "fake_app.exe", r"E:\Apps\Foo\fake_app.exe", 100.0)
+        daemon = make(
+            1200, 8888, "fake_daemon.exe", r"E:\Apps\Other\fake_daemon.exe", 101.2
+        )
+
+        self.scan([CMD, app], 100.0)
+        self.scan([CMD], 101.0)  # 主进程退出，deadline=102
+        self.scan([CMD, daemon], 101.5)  # 窗口期内出现，仍被绑定
+
+        members = {
+            m["pid"]: m for m in self.engine.snapshot_state()[0]["members"]
+        }
+        self.assertIn(1200, members)
+        self.assertEqual(members[1200]["basis"], "rule")
+
+        with mock.patch(
+            "chanshiguan.engine.terminate_process", return_value="terminated"
+        ) as term:
+            self.scan([CMD, daemon], 103.0)
+        self.assertEqual(term.call_args.args[0], 1200)
+
+    # ------------------------------------------------------------ 场景 4
+
+    def test_global_exclusion_never_grouped(self):
+        self.cfg.global_exclusions = ["fake_keepalive.exe"]
+        keep = make(
+            1300, 500, "fake_keepalive.exe", r"E:\Apps\Bar\fake_keepalive.exe", 100.0
+        )
+
+        self.scan([CMD, keep], 100.0)
+
+        self.assertEqual(self.engine.active_group_count(), 0)
+        skipped = self.events("process_skipped")
+        self.assertTrue(any(row["result"] == "global_exclusion" for row in skipped))
+
+    def test_launcher_is_not_root(self):
+        self.scan([CMD], 100.0)
+        self.assertEqual(self.engine.active_group_count(), 0)
+        self.assertTrue(
+            any(row["result"] == "launcher" for row in self.events("process_skipped"))
+        )
+
+    # ------------------------------------------------------------ 场景 5
+
+    def test_app_exclusion_skips_cleanup(self):
+        from chanshiguan.config import AppExclusion
+
+        self.cfg.app_exclusions = [AppExclusion(app="fake_app.exe", process="fake_child.exe")]
+        app = make(1000, 500, "fake_app.exe", r"E:\Apps\Foo\fake_app.exe", 100.0)
+        child = make(1001, 1000, "fake_child.exe", r"E:\Apps\Foo\fake_child.exe", 100.5)
+
+        self.scan([CMD, app, child], 100.0)
+        self.scan([CMD, child], 101.0)
+        with mock.patch("chanshiguan.engine.terminate_process") as term:
+            self.scan([CMD, child], 103.0)
+        term.assert_not_called()
+        skip = [row for row in self.events("cleanup_skip") if row["result"] == "app_excluded"]
+        self.assertEqual(len(skip), 1)
+
+    def test_pid_reuse_not_killed(self):
+        app = make(1000, 500, "fake_app.exe", r"E:\Apps\Foo\fake_app.exe", 100.0)
+        child = make(1001, 1000, "fake_child.exe", r"E:\Apps\Foo\fake_child.exe", 100.5)
+        self.scan([CMD, app, child], 100.0)
+
+        # 同一 pid 但创建时间不同，说明已被系统复用，不能当成原成员清理
+        reused = make(1001, 1000, "other.exe", r"E:\Apps\Other\other.exe", 200.0)
+        self.scan([CMD, reused], 101.0)
+        with mock.patch("chanshiguan.engine.terminate_process") as term:
+            self.scan([CMD, reused], 103.0)
+        term.assert_not_called()
+
+    def test_multiple_groups_are_independent(self):
+        app1 = make(1000, 500, "a.exe", r"E:\Apps\A\a.exe", 100.0)
+        app2 = make(2000, 500, "b.exe", r"E:\Apps\B\b.exe", 100.1)
+        c1 = make(1001, 1000, "a_child.exe", r"E:\Apps\A\a_child.exe", 100.2)
+        c2 = make(2001, 2000, "b_child.exe", r"E:\Apps\B\b_child.exe", 100.3)
+
+        self.scan([CMD, app1, app2, c1, c2], 100.0)
+        self.assertEqual(self.engine.active_group_count(), 2)
+
+        self.scan([CMD, app2, c2], 101.0)  # 只有 a 的主进程退出
+        with mock.patch(
+            "chanshiguan.engine.terminate_process", return_value="terminated"
+        ) as term:
+            self.scan([CMD, app2, c1, c2], 103.0)
+        killed = [call.args[0] for call in term.call_args_list]
+        self.assertEqual(killed, [1001])
+        self.assertEqual(self.engine.active_group_count(), 1)
+
+    def test_crash_without_window_still_cleans(self):
+        # 崩溃场景：主进程直接消失，没有正常退出流程
+        app = make(1000, 500, "fake_app.exe", r"E:\Apps\Foo\fake_app.exe", 100.0)
+        child = make(1001, 1000, "fake_child.exe", r"E:\Apps\Foo\fake_child.exe", 100.5)
+        self.scan([CMD, app, child], 100.0)
+        self.scan([CMD, child], 101.0)
+        with mock.patch(
+            "chanshiguan.engine.terminate_process", return_value="killed"
+        ) as term:
+            self.scan([CMD, child], 104.0)
+        self.assertEqual(term.call_count, 1)
+
+    def test_cleanup_failure_does_not_block_others(self):
+        app = make(1000, 500, "fake_app.exe", r"E:\Apps\Foo\fake_app.exe", 100.0)
+        c1 = make(1001, 1000, "c1.exe", r"E:\Apps\Foo\c1.exe", 100.5)
+        c2 = make(1002, 1000, "c2.exe", r"E:\Apps\Foo\c2.exe", 100.6)
+        self.scan([CMD, app, c1, c2], 100.0)
+        self.scan([CMD, c1, c2], 101.0)
+        with mock.patch(
+            "chanshiguan.engine.terminate_process", side_effect=["access_denied", "killed"]
+        ) as term:
+            self.scan([CMD, c1, c2], 103.0)
+        self.assertEqual(term.call_count, 2)
+        results = sorted(row["result"] for row in self.events("cleanup_result"))
+        self.assertEqual(results, ["access_denied", "killed"])
+
+
+# ------------------------------------------------------------ 场景 6
+
+    def test_process_without_window_is_not_grouped(self):
+        visible: set[int] = set()
+        engine = Engine(self.cfg, self.store, window_provider=lambda: visible)
+        app = make(1000, 500, "fake_app.exe", r"E:\Apps\Foo\fake_app.exe", 100.0)
+
+        with mock.patch("chanshiguan.engine.iter_processes", return_value=[CMD, app]):
+            engine.scan_once(now=100.0)
+
+        self.assertEqual(engine.active_group_count(), 0)
+        self.assertTrue(
+            any(row["result"] == "no_window" for row in self.events("process_skipped"))
+        )
+
+    def test_group_created_when_window_appears_later(self):
+        visible: set[int] = set()
+        engine = Engine(self.cfg, self.store, window_provider=lambda: visible)
+        app = make(1000, 500, "fake_app.exe", r"E:\Apps\Foo\fake_app.exe", 100.0)
+
+        with mock.patch("chanshiguan.engine.iter_processes", return_value=[CMD, app]):
+            engine.scan_once(now=100.0)
+        self.assertEqual(engine.active_group_count(), 0)
+
+        visible.add(1000)  # 窗口渲染出来的下一轮
+        with mock.patch("chanshiguan.engine.iter_processes", return_value=[CMD, app]):
+            engine.scan_once(now=101.0)
+        self.assertEqual(engine.active_group_count(), 1)
+        self.assertEqual(engine.snapshot_state()[0]["root_pid"], 1000)
+
+    def test_window_filter_can_be_disabled(self):
+        self.cfg.only_interactive_apps = False
+        engine = Engine(self.cfg, self.store, window_provider=lambda: set())
+        app = make(1000, 500, "fake_app.exe", r"E:\Apps\Foo\fake_app.exe", 100.0)
+
+        with mock.patch("chanshiguan.engine.iter_processes", return_value=[CMD, app]):
+            engine.scan_once(now=100.0)
+
+        self.assertEqual(engine.active_group_count(), 1)
+
+
+if __name__ == "__main__":
+    unittest.main()

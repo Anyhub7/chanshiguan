@@ -1,0 +1,27 @@
+# Python
+.venv/
+__pycache__/
+*.pyc
+*.pyo
+*.egg-info/
+
+# 运行时数据（配置、日志、导出）
+data/
+data_e2e/
+data_gui*/
+data_smoke*/
+data_exe/
+*.db
+*.log
+acc_out.txt
+test_out.txt
+
+# 打包产物与构建中间目录
+build/
+dist/
+*.spec
+assets/icon.ico
+
+# 临时截图与草稿
+ui_shot.png
+shot.py

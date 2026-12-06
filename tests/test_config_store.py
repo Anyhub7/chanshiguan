@@ -1,0 +1,148 @@
+"""配置与日志存储单元测试。"""
+
+from __future__ import annotations
+
+import json
+import os
+import tempfile
+import unittest
+
+from chanshiguan.config import AppExclusion, Config, ManualRule
+from chanshiguan.models import ProcessInfo
+from chanshiguan.store import EventStore
+
+
+def _proc(path: str) -> ProcessInfo:
+    return ProcessInfo(pid=1, ppid=0, name=path.rsplit("\\", 1)[-1], exe=path, create_time=0.0)
+
+
+class ConfigTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.path = os.path.join(self.tmp.name, "config.json")
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_default_file_created(self):
+        cfg = Config.load(self.path)
+        self.assertTrue(os.path.exists(self.path))
+        self.assertTrue(cfg.require_admin)
+        self.assertTrue(cfg.adopt_existing_on_start)  # 默认接管启动前已在运行的应用
+        self.assertTrue(cfg.only_interactive_apps)
+        self.assertEqual(len(cfg.manual_rules), 2)
+        self.assertTrue(all(rule.enabled for rule in cfg.manual_rules))
+
+    def test_default_rules_separate_two_installations(self):
+        """两个同名守护进程必须按目录区分，不能互相误杀。"""
+        from chanshiguan import ownership
+
+        rules = {rule.id: rule for rule in Config.default().manual_rules}
+        yuanhang = rules["ths-yuanhang-hxdaemon"]
+        hexin = rules["ths-hexin-hxdaemon"]
+
+        c_root = r"C:\同花顺远航版\bin\happ.exe"
+        c_target = r"C:\同花顺远航版\bin\hxdaemonprocess\hxdaemonprocess.exe"
+        d_root = r"D:\Program Files\同花顺软件\同花顺\同花顺\hexin.exe"
+        d_target = r"D:\Program Files\同花顺软件\同花顺\同花顺\hxdaemonprocess\hxdaemonprocess.exe"
+
+        self.assertTrue(ownership.rule_matches_main(yuanhang, "happ.exe", c_root))
+        self.assertTrue(ownership.rule_matches_target(yuanhang, _proc(c_target)))
+        self.assertFalse(ownership.rule_matches_main(yuanhang, "hexin.exe", d_root))
+        self.assertFalse(ownership.rule_matches_target(yuanhang, _proc(d_target)))
+
+        self.assertTrue(ownership.rule_matches_main(hexin, "hexin.exe", d_root))
+        self.assertTrue(ownership.rule_matches_target(hexin, _proc(d_target)))
+        self.assertFalse(ownership.rule_matches_main(hexin, "happ.exe", c_root))
+        self.assertFalse(ownership.rule_matches_target(hexin, _proc(c_target)))
+
+    def test_round_trip(self):
+        cfg = Config()
+        cfg.cleanup_delay_seconds = 3.5
+        cfg.scan_interval_ms = 900
+        cfg.scope_paths = [r"E:\Apps"]
+        cfg.manual_rules = [
+            ManualRule(
+                id="r1",
+                main_name="a.exe",
+                target_name="b.exe",
+                enabled=True,
+                note="测试",
+            )
+        ]
+        cfg.app_exclusions = [AppExclusion(app="a.exe", process="c.exe")]
+        cfg.save(self.path)
+
+        loaded = Config.load(self.path)
+        self.assertAlmostEqual(loaded.cleanup_delay_seconds, 3.5)
+        self.assertEqual(loaded.scan_interval_ms, 900)
+        self.assertEqual(loaded.scope_paths, [r"E:\Apps"])
+        self.assertEqual(loaded.manual_rules[0].target_name, "b.exe")
+        self.assertEqual(loaded.app_exclusions[0].process, "c.exe")
+
+    def test_unknown_and_bad_values_ignored(self):
+        with open(self.path, "w", encoding="utf-8") as fp:
+            json.dump(
+                {
+                    "unknown_key": 1,
+                    "scan_interval_ms": "not-a-number",
+                    "cleanup_delay_seconds": "2.5",
+                    "require_admin": False,
+                },
+                fp,
+            )
+        cfg = Config.load(self.path)
+        self.assertEqual(cfg.scan_interval_ms, Config.default().scan_interval_ms)
+        self.assertAlmostEqual(cfg.cleanup_delay_seconds, 2.5)
+        self.assertFalse(cfg.require_admin)
+
+    def test_invalid_json_raises(self):
+        with open(self.path, "w", encoding="utf-8") as fp:
+            fp.write("{not json")
+        with self.assertRaises(json.JSONDecodeError):
+            Config.load(self.path)
+
+
+class StoreTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.db = os.path.join(self.tmp.name, "events.db")
+        self.store = EventStore(self.db, retention_days=30)
+
+    def tearDown(self):
+        self.store.close()
+        self.tmp.cleanup()
+
+    def test_log_and_query(self):
+        self.store.log("group_created", gid=1, pid=100, name="a.exe", basis="root")
+        self.store.log("cleanup_result", gid=1, pid=101, name="b.exe", result="terminated")
+        rows = self.store.recent(10)
+        self.assertEqual(len(rows), 2)
+        self.assertEqual(rows[0]["event"], "cleanup_result")
+        self.assertIn("time_text", rows[0])
+        self.assertEqual(self.store.count(), 2)
+
+    def test_export_csv(self):
+        self.store.log("agent_start", result="degraded")
+        out = os.path.join(self.tmp.name, "out.csv")
+        path = self.store.export_csv(out)
+        self.assertTrue(os.path.exists(path))
+        with open(path, "r", encoding="utf-8-sig") as fp:
+            text = fp.read()
+        self.assertIn("agent_start", text)
+        self.assertIn("time_text", text.splitlines()[0])
+
+    def test_purge_old(self):
+        self.store.log("old_event")
+        import time as _time
+
+        with self.store._lock:  # noqa: SLF001 - 测试直接构造过期数据
+            self.store._conn.execute("UPDATE events SET ts = ?", (_time.time() - 90 * 86400,))
+            self.store._conn.commit()
+        removed = self.store.purge_old()
+        self.assertEqual(removed, 1)
+        self.assertEqual(self.store.count(), 0)
+
+
+if __name__ == "__main__":
+    unittest.main()
