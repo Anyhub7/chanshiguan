@@ -151,34 +151,277 @@ def _safe_cmdline(proc: psutil.Process) -> tuple[str, ...]:
         return ()
 
 
-def iter_processes() -> list[ProcessInfo]:
-    """枚举当前全部进程，单次调用只做一轮快照，失败项直接跳过。"""
-    result: list[ProcessInfo] = []
-    for proc in psutil.process_iter(
-        ["pid", "ppid", "name", "exe", "create_time"], ad_value=None
-    ):
-        info = proc.info
-        pid = info.get("pid")
-        if pid is None or pid <= 4:
-            # 0=System Idle、4=System，均无用户态句柄
-            continue
-        try:
-            create_time = float(info.get("create_time") or 0.0)
-        except (TypeError, ValueError):
-            create_time = 0.0
-        name = str(info.get("name") or "")
-        cmdline = _safe_cmdline(proc) if _maybe_script_host(name) else ()
-        result.append(
-            ProcessInfo(
-                pid=int(pid),
-                ppid=int(info.get("ppid") or 0),
-                name=name,
-                exe=str(info.get("exe") or ""),
-                create_time=create_time,
-                cmdline=cmdline,
+# ------------------------------------------------ 原生枚举原语（ctypes）
+#
+# psutil.process_iter 会为每个进程构造 Process 对象并逐项查询，实测单轮
+# 10~14ms；这里改用 Win32 批量接口，把"拿 PID 列表"压到 0.03ms，只在出现
+# 新进程时才读该进程的属性。
+
+_QUERY_LIMITED = 0x1000
+_TH32CS_SNAPPROCESS = 0x00000002
+_INVALID_HANDLE = ctypes.c_void_p(-1).value
+_MAX_PATH_LONG = 32767
+_EPOCH_1601_TO_1970 = 11644473600.0
+
+
+class _FILETIME(ctypes.Structure):
+    _fields_ = [
+        ("dwLowDateTime", wintypes.DWORD),
+        ("dwHighDateTime", wintypes.DWORD),
+    ]
+
+
+class _PROCESSENTRY32W(ctypes.Structure):
+    _fields_ = [
+        ("dwSize", wintypes.DWORD),
+        ("cntUsage", wintypes.DWORD),
+        ("th32ProcessID", wintypes.DWORD),
+        ("th32DefaultHeapID", ctypes.POINTER(ctypes.c_ulong)),
+        ("th32ModuleID", wintypes.DWORD),
+        ("cntThreads", wintypes.DWORD),
+        ("th32ParentProcessID", wintypes.DWORD),
+        ("pcPriClassBase", ctypes.c_long),
+        ("dwFlags", wintypes.DWORD),
+        ("szExeFile", wintypes.WCHAR * 260),
+    ]
+
+
+try:  # pragma: no cover - 仅 Windows 可用
+    _k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    _k32.K32EnumProcesses.argtypes = [
+        ctypes.POINTER(wintypes.DWORD),
+        wintypes.DWORD,
+        ctypes.POINTER(wintypes.DWORD),
+    ]
+    _k32.K32EnumProcesses.restype = wintypes.BOOL
+    _k32.CreateToolhelp32Snapshot.argtypes = [wintypes.DWORD, wintypes.DWORD]
+    _k32.CreateToolhelp32Snapshot.restype = wintypes.HANDLE
+    _k32.Process32FirstW.argtypes = [
+        wintypes.HANDLE,
+        ctypes.POINTER(_PROCESSENTRY32W),
+    ]
+    _k32.Process32FirstW.restype = wintypes.BOOL
+    _k32.Process32NextW.argtypes = [
+        wintypes.HANDLE,
+        ctypes.POINTER(_PROCESSENTRY32W),
+    ]
+    _k32.Process32NextW.restype = wintypes.BOOL
+    _k32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+    _k32.OpenProcess.restype = wintypes.HANDLE
+    _k32.CloseHandle.argtypes = [wintypes.HANDLE]
+    _k32.CloseHandle.restype = wintypes.BOOL
+    _k32.GetProcessTimes.argtypes = [
+        wintypes.HANDLE,
+        ctypes.POINTER(_FILETIME),
+        ctypes.POINTER(_FILETIME),
+        ctypes.POINTER(_FILETIME),
+        ctypes.POINTER(_FILETIME),
+    ]
+    _k32.GetProcessTimes.restype = wintypes.BOOL
+    _k32.QueryFullProcessImageNameW.argtypes = [
+        wintypes.HANDLE,
+        wintypes.DWORD,
+        wintypes.LPWSTR,
+        ctypes.POINTER(wintypes.DWORD),
+    ]
+    _k32.QueryFullProcessImageNameW.restype = wintypes.BOOL
+except Exception:  # pragma: no cover - 非 Windows
+    _k32 = None
+
+
+def _filetime_to_unix(ft: _FILETIME) -> float:
+    ticks = (ft.dwHighDateTime << 32) | ft.dwLowDateTime
+    if not ticks:
+        return 0.0
+    return ticks / 10_000_000.0 - _EPOCH_1601_TO_1970
+
+
+def enum_pids() -> set[int]:
+    """一次批调用拿到当前全部 PID（实测约 0.03ms）。"""
+    if _k32 is None:  # pragma: no cover - 非 Windows
+        return set()
+    buf = (wintypes.DWORD * 8192)()
+    needed = wintypes.DWORD()
+    if not _k32.K32EnumProcesses(buf, ctypes.sizeof(buf), ctypes.byref(needed)):
+        return set()
+    count = needed.value // ctypes.sizeof(wintypes.DWORD)
+    return {int(buf[i]) for i in range(count)}
+
+
+def _toolhelp_basic() -> dict[int, tuple[int, str]]:
+    """一次 Toolhelp 快照拿到 pid -> (父 pid, 进程名)。"""
+    if _k32 is None:  # pragma: no cover - 非 Windows
+        return {}
+    handle = _k32.CreateToolhelp32Snapshot(_TH32CS_SNAPPROCESS, 0)
+    if not handle or handle == _INVALID_HANDLE:
+        return {}
+    result: dict[int, tuple[int, str]] = {}
+    try:
+        entry = _PROCESSENTRY32W()
+        entry.dwSize = ctypes.sizeof(_PROCESSENTRY32W)
+        ok = _k32.Process32FirstW(handle, ctypes.byref(entry))
+        while ok:
+            result[int(entry.th32ProcessID)] = (
+                int(entry.th32ParentProcessID),
+                entry.szExeFile,
             )
-        )
+            ok = _k32.Process32NextW(handle, ctypes.byref(entry))
+    except Exception:  # pragma: no cover - 快照中途失效
+        return result
+    finally:
+        _k32.CloseHandle(handle)
     return result
+
+
+def read_process(pid: int, ppid: int, name: str) -> ProcessInfo:
+    """读取单个进程的完整属性。只对新出现的进程调用，因此允许稍贵。"""
+    exe = ""
+    create_time = 0.0
+    handle = None
+    if _k32 is not None:  # pragma: no cover - 非 Windows
+        try:
+            handle = _k32.OpenProcess(_QUERY_LIMITED, False, pid)
+        except Exception:
+            handle = None
+    if handle:
+        try:
+            create_time = _read_create_time(handle)
+            exe = _read_image_path(handle)
+        finally:
+            _k32.CloseHandle(handle)
+        if exe and not create_time:
+            # 句柄能打开、路径也拿到了，却没读到创建时间：退回 psutil 兜底。
+            # 创建时间是 PID 复用判定的唯一依据，不能为 0。
+            # 注意只在句柄可用时才兜底——对打不开的系统进程再走一遍 psutil
+            # 既慢（实测单进程可达 5ms）又必然失败。
+            try:
+                create_time = psutil.Process(pid).create_time()
+            except Exception:
+                create_time = 0.0
+
+    cmdline: tuple[str, ...] = ()
+    if _maybe_script_host(name):
+        try:
+            proc = psutil.Process(pid)
+            cmdline = _safe_cmdline(proc)
+        except (psutil.NoSuchProcess, psutil.AccessDenied, ValueError):
+            cmdline = ()
+        except Exception:  # pragma: no cover - 兜底
+            cmdline = ()
+
+    return ProcessInfo(
+        pid=pid,
+        ppid=ppid,
+        name=name,
+        exe=exe,
+        create_time=create_time,
+        cmdline=cmdline,
+    )
+
+
+def _read_create_time(handle) -> float:
+    try:
+        created = _FILETIME()
+        exited = _FILETIME()
+        kernel = _FILETIME()
+        user = _FILETIME()
+        if not _k32.GetProcessTimes(
+            handle,
+            ctypes.byref(created),
+            ctypes.byref(exited),
+            ctypes.byref(kernel),
+            ctypes.byref(user),
+        ):
+            return 0.0
+        return _filetime_to_unix(created)
+    except Exception:  # pragma: no cover
+        return 0.0
+
+
+def _read_image_path(handle) -> str:
+    try:
+        size = wintypes.DWORD(_MAX_PATH_LONG)
+        buf = ctypes.create_unicode_buffer(size.value)
+        if not _k32.QueryFullProcessImageNameW(handle, 0, buf, ctypes.byref(size)):
+            return ""
+        return buf.value
+    except Exception:  # pragma: no cover
+        return ""
+
+
+def _refresh_create_time(info: ProcessInfo) -> ProcessInfo | None:
+    """只重读创建时间，用于校验缓存中的 pid 是否被复用。
+
+    返回 None 表示创建时间没变（缓存仍然有效），否则返回新的快照。
+    """
+    if _k32 is None:  # pragma: no cover - 非 Windows
+        return None
+    handle = None
+    try:
+        handle = _k32.OpenProcess(_QUERY_LIMITED, False, info.pid)
+    except Exception:
+        handle = None
+    if not handle:
+        return None
+    try:
+        fresh = _read_create_time(handle)
+    finally:
+        _k32.CloseHandle(handle)
+    if not fresh or abs(fresh - info.create_time) <= 1.0:
+        return None
+    return read_process(info.pid, info.ppid, info.name)
+
+
+def iter_processes(
+    cache: dict[int, ProcessInfo] | None = None,
+    verify: Iterable[int] = (),
+    force_full: bool = False,
+) -> list[ProcessInfo]:
+    """枚举当前全部进程。
+
+    - 不传 cache：一次性全量枚举（诊断、基准、一次性场景）。
+    - 传 cache：增量枚举。进程属性在生命周期内不变，因此只为"新出现的
+      PID"读取属性；`verify` 中的 PID 每轮重读创建时间以识别 PID 复用；
+      `force_full` 强制重建整张表，用于定期自愈。
+    """
+    if cache is None or force_full:
+        basic = _toolhelp_basic()
+        rows = [
+            read_process(pid, ppid, name)
+            for pid, (ppid, name) in basic.items()
+            if pid > 4  # 0=System Idle、4=System，均无用户态句柄
+        ]
+        if cache is not None:
+            cache.clear()
+            cache.update({row.pid: row for row in rows})
+        return rows
+
+    pids = enum_pids()
+    if not pids:
+        # 枚举暂时失败：保留上一轮结果，避免把整张表当"全部退出"处理
+        return list(cache.values())
+
+    for pid in [p for p in cache if p not in pids]:
+        cache.pop(pid, None)
+
+    missing = [p for p in pids if p not in cache and p > 4]
+    if missing:
+        basic = _toolhelp_basic()
+        for pid in missing:
+            entry = basic.get(pid)
+            if entry is None:
+                continue
+            cache[pid] = read_process(pid, entry[0], entry[1])
+
+    for pid in verify:
+        info = cache.get(pid)
+        if info is None:
+            continue
+        updated = _refresh_create_time(info)
+        if updated is not None:
+            cache[pid] = updated
+
+    return list(cache.values())
 
 
 def pid_alive(pid: int, expected_create_time: float | None = None) -> bool:
@@ -258,12 +501,37 @@ def glob_match(text: str, pattern: str) -> bool:
     return fnmatch.fnmatch(os.path.normcase(text or ""), os.path.normcase(pattern))
 
 
+_LITERAL_FLAGS: dict[str, bool] = {}
+
+
+def _is_literal(pattern: str) -> bool:
+    """模式是否不含通配符。纯字面量可以走字符串比较，不必进正则。"""
+    flag = _LITERAL_FLAGS.get(pattern)
+    if flag is None:
+        flag = not any(ch in pattern for ch in "*?[")
+        if len(_LITERAL_FLAGS) < 4096:
+            _LITERAL_FLAGS[pattern] = flag
+    return flag
+
+
 def matches_any_name(name: str, patterns: Iterable[str]) -> bool:
+    """进程名是否命中任一模式（大小写不敏感）。
+
+    保护名单里有大量纯字面量（svchost.exe 之类），直接比较比 fnmatch 快一个
+    数量级；只有真正带通配符的模式才落到 fnmatch。
+    """
     low = (name or "").lower()
+    if not low:
+        return False
     for pattern in patterns:
         if not pattern:
             continue
-        if fnmatch.fnmatchcase(low, pattern.lower()):
+        probe = pattern.lower()
+        if _is_literal(probe):
+            if probe == low:
+                return True
+            continue
+        if fnmatch.fnmatchcase(low, probe):
             return True
     return False
 

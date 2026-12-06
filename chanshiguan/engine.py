@@ -31,6 +31,10 @@ from .winutil import iter_processes, terminate_process, visible_window_pids
 
 EventCallback = Callable[[dict[str, Any]], None]
 
+# 每隔多少轮做一次全量重建。增量枚举依赖"进程属性在生命周期内不变"，
+# 定期重建用于兜住 PID 复用等极端情况，代价被摊薄到几十轮里。
+FULL_REFRESH_ROUNDS = 40
+
 # 这些跳过原因只记录一次，避免日志被系统进程刷屏
 LOGGED_SKIP_REASONS = {
     "self",
@@ -62,6 +66,14 @@ class Engine:
         self.groups: dict[int, Group] = {}
         self.pid_index: dict[int, int] = {}
         self.known: dict[int, float] = {}
+        self._proc_cache: dict[int, ProcessInfo] = {}
+        self._rounds_since_full = 0
+        # 判定结果缓存：进程属性在其生命周期内不变，配置也只在重启引擎时
+        # 才会变化，因此这些结论可以按 pid + 创建时间安全复用。
+        self._group_epoch = 0
+        self._evaluated: dict[int, tuple[float, int]] = {}
+        self._exclusion: dict[int, tuple[float, bool, str]] = {}
+        self._root_verdict: dict[int, tuple[float, bool, str]] = {}
         self._skip_logged: set[tuple[int, float, str]] = set()
         self._launcher_pids: set[int] = set()
         self._adopted = False
@@ -122,7 +134,7 @@ class Engine:
 
     def scan_once(self, now: float | None = None) -> None:
         now = time.time() if now is None else now
-        snapshot = {p.pid: p for p in iter_processes()}
+        snapshot = self._take_snapshot()
         visible = self._detect_visible_pids()
         with self._lock:
             self._adopt_existing(snapshot)
@@ -131,8 +143,36 @@ class Engine:
             self._handover_launcher_groups(snapshot, now)
             self._advance_liveness(snapshot, now)
             self._collect_members(snapshot, now, visible)
-            self._run_due_cleanup(now)
+            self._run_due_cleanup(snapshot, now)
             self._prune_closed()
+            self._prune_stale(snapshot)
+
+    def _take_snapshot(self) -> dict[int, ProcessInfo]:
+        """取本轮进程快照。
+
+        只把"正在被监护的进程"交给枚举器逐轮校验创建时间——它们是唯一
+        可能被终止的对象，PID 复用必须在这里被识别；其余进程靠缓存复用，
+        等它退出后从 PID 列表消失时自然淘汰。
+        """
+        self._rounds_since_full += 1
+        force_full = self._rounds_since_full >= FULL_REFRESH_ROUNDS
+        if force_full:
+            self._rounds_since_full = 0
+        raw = iter_processes(
+            self._proc_cache,
+            verify=self._watched_pids(),
+            force_full=force_full,
+        )
+        if isinstance(raw, dict):
+            return raw
+        return {p.pid: p for p in raw}
+
+    def _watched_pids(self) -> set[int]:
+        pids = set(self.pid_index)
+        for group in self.groups.values():
+            if group.status != GROUP_CLOSED:
+                pids.add(group.root_pid)
+        return pids
 
     def _detect_visible_pids(self) -> set[int] | None:
         """当前拥有可见窗口的进程集合；None 表示本次不过滤。"""
@@ -228,6 +268,7 @@ class Engine:
             )
             self.pid_index[successor.pid] = group.gid
             self.known[successor.pid] = successor.create_time
+            self._bump_epoch()
             self.log(
                 "group_handover",
                 gid=group.gid,
@@ -330,19 +371,23 @@ class Engine:
                 self._note_skip(info, "self")
                 continue
 
-            excluded, reason = ownership.is_excluded(
-                info, self.cfg, self.self_pid, self.self_create_time
-            )
+            excluded, reason = self._excluded(info)
             if excluded:
                 self._note_skip(info, reason)
                 continue
 
-            if self._try_join_by_tree(info, snapshot, now):
-                continue
-            if self._try_join_by_dir(info, now):
-                continue
-            if self._try_join_by_rule(info, now):
-                continue
+            if self._binding_settled(info):
+                # 自上次组结构变化以来源属判定已失败过一次，本轮不必重试。
+                # 组一旦新增或关闭会推进 epoch，届时全体重算。
+                pass
+            else:
+                if self._try_join_by_tree(info, snapshot, now):
+                    continue
+                if self._try_join_by_dir(info, now):
+                    continue
+                if self._try_join_by_rule(info, now):
+                    continue
+                self._evaluated[info.pid] = (info.create_time, self._group_epoch)
 
             if self._known_before(info):
                 continue
@@ -352,9 +397,7 @@ class Engine:
                 self.known[info.pid] = info.create_time
                 continue
 
-            allowed, reason = ownership.should_be_root(
-                info, self.cfg, self.self_pid, self.self_create_time
-            )
+            allowed, reason = self._root_allowed(info)
             if not allowed:
                 self._note_skip(info, reason)
                 self.known[info.pid] = info.create_time
@@ -365,6 +408,41 @@ class Engine:
                 self._note_skip(info, "no_window")
                 continue
             self._create_group(info, now)
+
+    # ------------------------------------------------------- 判定结果缓存
+
+    def _excluded(self, info: ProcessInfo) -> tuple[bool, str]:
+        stamp = self._exclusion.get(info.pid)
+        if stamp is not None and abs(stamp[0] - info.create_time) <= 1.0:
+            return stamp[1], stamp[2]
+        excluded, reason = ownership.is_excluded(
+            info, self.cfg, self.self_pid, self.self_create_time
+        )
+        self._exclusion[info.pid] = (info.create_time, excluded, reason)
+        return excluded, reason
+
+    def _binding_settled(self, info: ProcessInfo) -> bool:
+        stamp = self._evaluated.get(info.pid)
+        if stamp is None:
+            return False
+        return (
+            abs(stamp[0] - info.create_time) <= 1.0
+            and stamp[1] == self._group_epoch
+        )
+
+    def _root_allowed(self, info: ProcessInfo) -> tuple[bool, str]:
+        stamp = self._root_verdict.get(info.pid)
+        if stamp is not None and abs(stamp[0] - info.create_time) <= 1.0:
+            return stamp[1], stamp[2]
+        allowed, reason = ownership.should_be_root(
+            info, self.cfg, self.self_pid, self.self_create_time
+        )
+        self._root_verdict[info.pid] = (info.create_time, allowed, reason)
+        return allowed, reason
+
+    def _bump_epoch(self) -> None:
+        """组结构变化：所有"判定失败"的结论作废，下一轮重新尝试归属。"""
+        self._group_epoch += 1
 
     def _try_join_by_tree(
         self,
@@ -494,6 +572,7 @@ class Engine:
         self.groups[gid] = group
         self.pid_index[info.pid] = gid
         self.known[info.pid] = info.create_time
+        self._bump_epoch()
         self.log(
             "group_created",
             gid=gid,
@@ -533,15 +612,20 @@ class Engine:
 
     # ---------------------------------------------------------------- 清理
 
-    def _run_due_cleanup(self, now: float) -> None:
+    def _run_due_cleanup(self, snapshot: dict[int, ProcessInfo], now: float) -> None:
         for group in list(self.groups.values()):
             if group.status != GROUP_PENDING:
                 continue
             if group.cleanup_deadline is not None and now < group.cleanup_deadline:
                 continue
-            self._cleanup_group(group, now)
+            self._cleanup_group(group, snapshot, now)
 
-    def _cleanup_group(self, group: Group, now: float) -> None:
+    def _cleanup_group(
+        self,
+        group: Group,
+        snapshot: dict[int, ProcessInfo],
+        now: float,
+    ) -> None:
         self.log(
             "cleanup_start",
             gid=group.gid,
@@ -552,7 +636,7 @@ class Engine:
             detail=f"待核查成员 {len(group.members)} 个",
         )
 
-        snapshot = {p.pid: p for p in iter_processes()}
+        # 直接复用本轮快照，不再二次全量枚举（少一次整表扫描）
         self._final_collect(group, snapshot, now)
 
         ordered = sorted(
@@ -635,6 +719,7 @@ class Engine:
             group.status = GROUP_CLOSED
             for pid in list(group.members):
                 self.pid_index.pop(pid, None)
+        self._bump_epoch()
         self.log(
             "group_closed",
             gid=group.gid,
@@ -687,6 +772,18 @@ class Engine:
                     continue
                 self._join(group, info, "rule", now, rule_id=rule.id)
                 break
+
+    def _prune_stale(self, snapshot: dict[int, ProcessInfo]) -> None:
+        """回收已退出进程留下的索引，避免长跑时字典无界增长。"""
+        alive = snapshot.keys()
+        for pid in [p for p in self.known if p not in alive]:
+            self.known.pop(pid, None)
+        for table in (self._evaluated, self._exclusion, self._root_verdict):
+            if len(table) > len(alive) * 2 + 32:
+                for pid in [p for p in table if p not in alive]:
+                    table.pop(pid, None)
+        if self._skip_logged:
+            self._skip_logged = {k for k in self._skip_logged if k[0] in alive}
 
     def _prune_closed(self) -> None:
         closed = [g for g in self.groups.values() if g.status == GROUP_CLOSED]

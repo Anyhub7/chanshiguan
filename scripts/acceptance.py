@@ -687,6 +687,39 @@ def scenario_window_filter() -> None:
         stop_agent(agent)
 
 
+def measure_scan_round(rounds: int = 30) -> tuple[float, float]:
+    """在验收进程内直接测量引擎一整轮 scan_once 的耗时（毫秒，中位数与峰值）。
+
+    这是唯一与生产调度口径一致的数字：包含进程枚举、归属判定、事件落库
+    与定期的全量重建。旧版把 psutil 枚举当作"单轮扫描"，只覆盖了其中
+    一小段，会严重低估开销。
+
+    取中位数而不是平均值：系统里随时有进程启停，出现新进程的那一轮要额外
+    做一次 Toolhelp 快照（约 5 ms），平均值会被这些偶发轮次拉高。
+    """
+    import statistics
+    import tempfile
+
+    sys.path.insert(0, str(PROJECT))
+    from chanshiguan.config import Config as _Config
+    from chanshiguan.engine import Engine as _Engine
+    from chanshiguan.store import EventStore as _Store
+
+    tmp = tempfile.mkdtemp(prefix="scan_round_")
+    cfg = _Config.default()
+    engine = _Engine(cfg, _Store(os.path.join(tmp, "bench.db")))
+    for _ in range(3):  # 预热：填满进程缓存
+        engine.scan_once()
+    samples = []
+    for _ in range(rounds):
+        began = time.perf_counter()
+        engine.scan_once()
+        samples.append((time.perf_counter() - began) * 1000)
+    engine.store.close()
+    shutil.rmtree(tmp, ignore_errors=True)
+    return statistics.median(samples), max(samples)
+
+
 def scenario_performance() -> None:
     """S10：空载资源占用。"""
     data = prepare("s10")
@@ -713,16 +746,23 @@ def scenario_performance() -> None:
         t0 = time.perf_counter()
         for _ in range(10):
             list(psutil.process_iter(["pid", "name", "exe"]))
-        scan_ms = (time.perf_counter() - t0) / 10 * 1000
+        psutil_ms = (time.perf_counter() - t0) / 10 * 1000
 
-        ok = cpu_avg <= 3.0 and rss_avg <= 150
+        # 整轮扫描耗时：在验收进程内直接跑引擎的一轮扫描，口径与生产完全一致。
+        # 旧版这里测的是 psutil 枚举，只是整轮里的一小段，会低估真实开销。
+        round_ms, round_peak = measure_scan_round()
+
+        ok = cpu_avg <= 3.0 and rss_avg <= 150 and round_ms <= 20.0
         record(
             "AC-15 空载资源占用",
-            "空载监护时平均 CPU ≤ 3%（单核）、平均内存 ≤ 150MB",
+            "空载监护时平均 CPU ≤ 3%（单核）、平均内存 ≤ 150MB、"
+            "单轮扫描中位数 ≤ 20ms（占空比 ≤ 1.5%）",
             ok,
             f"CPU 平均 {cpu_avg:.2f}% / 峰值 {cpu_max:.2f}%；"
             f"内存平均 {rss_avg:.1f}MB / 峰值 {rss_max:.1f}MB；"
-            f"单轮进程枚举 {scan_ms:.1f}ms",
+            f"单轮扫描中位 {round_ms:.2f}ms / 峰值 {round_peak:.2f}ms"
+            f"（占空比 {round_ms / 1500 * 100:.2f}%）；"
+            f"对照 psutil 枚举 {psutil_ms:.1f}ms",
         )
     finally:
         stop_agent(agent)
