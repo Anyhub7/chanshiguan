@@ -1,4 +1,4 @@
-# Run unit tests followed by the end-to-end acceptance suite.
+﻿# Run unit tests followed by the end-to-end acceptance suite.
 $ErrorActionPreference = "Continue"
 $root = Split-Path -Parent $PSScriptRoot
 $python = Join-Path $root ".venv\Scripts\python.exe"

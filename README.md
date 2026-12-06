@@ -57,7 +57,22 @@ powershell -ExecutionPolicy Bypass -File scripts\run_as_admin.ps1
 # 产物：dist\铲屎官\铲屎官.exe（单文件启动器 + _internal 依赖目录）
 ```
 
-### 2.4 命令行模式（调试用）
+### 2.4 开机自启
+
+双击仓库根目录的 `安装开机自启.bat`，UAC 弹窗确认后即可。它会注册一个「登录时」触发、以最高权限运行的计划任务，登录后不弹 UAC 直接进入托盘。
+
+取消自启：`powershell -ExecutionPolicy Bypass -File scripts\install_autostart.ps1 -Remove`。
+
+**脚本编码约定（改脚本前必读）**
+
+| 文件类型 | 编码 | 原因 |
+| --- | --- | --- |
+| `*.bat` | GBK（ANSI）、无 BOM、`chcp 936` | 中文 Windows 的 cmd 用 GBK 解析。若存成 UTF-8 再 `chcp 65001`，代码页切换会让行边界错位，中文注释的后半截被当成命令执行，报“不是内部或外部命令” |
+| `*.ps1` | UTF-8 **带 BOM** | PowerShell 5.1 只有见到 BOM 才按 UTF-8 解码；无 BOM 会按 ANSI 读，中文提示全部乱码 |
+
+这条约定由验收项 AC-23 自动检查，编码被改坏时验收会直接失败。
+
+### 2.5 命令行模式（调试用）
 
 ```powershell
 .\.venv\Scripts\python.exe -m chanshiguan --check        # 环境自检

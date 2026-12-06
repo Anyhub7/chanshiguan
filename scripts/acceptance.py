@@ -972,6 +972,42 @@ def scenario_same_instance() -> None:
         stop_agent(agent)
 
 
+def scenario_script_encoding() -> None:
+    """S17：分发脚本编码自检。
+
+    bat 必须为 GBK（ANSI）且不带 BOM，否则中文 Windows 的 cmd 在
+    chcp 切换代码页时会错位行边界，把中文注释当成命令执行。
+    ps1 必须带 UTF-8 BOM，否则 PowerShell 5.1 会按 ANSI 解码导致中文乱码。
+    """
+    problems: list[str] = []
+    for name in ("安装开机自启.bat", "启动铲屎官.bat"):
+        path = PROJECT / name
+        if not path.exists():
+            problems.append(f"{name} 不存在")
+            continue
+        raw = path.read_bytes()
+        if raw.startswith(b"\xef\xbb\xbf"):
+            problems.append(f"{name} 带 UTF-8 BOM")
+            continue
+        try:
+            raw.decode("gbk")
+        except UnicodeDecodeError:
+            problems.append(f"{name} 不是 GBK 编码")
+        if b"chcp 65001" in raw:
+            problems.append(f"{name} 仍在切 65001 代码页")
+
+    for path in sorted((PROJECT / "scripts").glob("*.ps1")):
+        if not path.read_bytes().startswith(b"\xef\xbb\xbf"):
+            problems.append(f"{path.name} 缺少 UTF-8 BOM")
+
+    record(
+        "AC-23 分发脚本编码",
+        "bat 为 GBK 且不切 65001，ps1 为带 BOM 的 UTF-8，中文提示在 cmd/PowerShell 5.1 下不乱码",
+        not problems,
+        "；".join(problems) if problems else "bat: GBK 无 BOM，chcp 936；ps1: UTF-8 BOM",
+    )
+
+
 def scenario_autostart() -> None:
     """S15：开机自启（登录即启动、最高权限）配置能力。"""
     install = PROJECT / "scripts" / "install_autostart.ps1"
@@ -1122,6 +1158,7 @@ def main() -> int:
         ("S14 启动即接管", scenario_adopt_existing),
         ("S15 开机自启", scenario_autostart),
         ("S16 同类实例免牵连", scenario_same_instance),
+        ("S17 分发脚本编码", scenario_script_encoding),
     ]
     for title, func in scenarios:
         print(f"\n--- {title} ---")

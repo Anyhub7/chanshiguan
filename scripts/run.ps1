@@ -1,4 +1,4 @@
-# Launch chanshiguan using the project virtual environment.
+﻿# Launch chanshiguan using the project virtual environment.
 $ErrorActionPreference = "Stop"
 $root = Split-Path -Parent $PSScriptRoot
 $python = Join-Path $root ".venv\Scripts\python.exe"

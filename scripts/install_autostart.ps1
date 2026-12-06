@@ -1,4 +1,4 @@
-# 注册 / 卸载「铲屎官」开机自启（登录即启动，最高权限，无 UAC 弹窗）
+﻿# 注册 / 卸载「铲屎官」开机自启（登录即启动，最高权限，无 UAC 弹窗）
 #
 #   注册：  .\scripts\install_autostart.ps1
 #   卸载：  .\scripts\install_autostart.ps1 -Remove

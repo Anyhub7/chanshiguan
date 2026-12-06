@@ -1,4 +1,4 @@
-# Launch chanshiguan with administrator privileges (UAC prompt expected).
+﻿# Launch chanshiguan with administrator privileges (UAC prompt expected).
 # Any extra arguments are forwarded to the program, e.g.
 #   powershell -ExecutionPolicy Bypass -File scripts\run_as_admin.ps1 --duration 30 --no-panel
 $ErrorActionPreference = "Stop"

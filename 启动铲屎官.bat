@@ -1,5 +1,5 @@
 @echo off
-chcp 65001 >nul
+chcp 936 >nul
 cd /d "%~dp0"
-echo æ­£åœ¨ä»¥ç®¡ç†å‘˜æƒé™å¯åŠ¨é“²å±Žå®˜ï¼Œè¯·åœ¨ UAC å¼¹çª—ä¸­é€‰æ‹©"æ˜¯"...
+echo ÕýÔÚÒÔ¹ÜÀíÔ±È¨ÏÞÆô¶¯²ùÊº¹Ù£¬ÇëÔÚ UAC µ¯´°ÖÐÑ¡Ôñ"ÊÇ"...
 powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0scripts\run_as_admin.ps1" %*

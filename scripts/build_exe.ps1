@@ -1,4 +1,4 @@
-# 构建独立 exe（onedir 模式，运行时单进程）
+﻿# 构建独立 exe（onedir 模式，运行时单进程）
 $ErrorActionPreference = "Stop"
 $root = Split-Path -Parent $PSScriptRoot
 Set-Location $root

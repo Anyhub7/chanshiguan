@@ -1,6 +1,6 @@
 @echo off
-chcp 65001 >nul
-rem ä¸€é”®å®‰è£…ã€Œé“²å±Žå®˜ã€å¼€æœºè‡ªå¯ï¼šç™»å½•åŽç¬¬ä¸€ä¸ªä»¥æœ€é«˜æƒé™é™é»˜å¯åŠ¨
+chcp 936 >nul
+rem Ò»¼ü°²×°¡¸²ùÊº¹Ù¡¹¿ª»ú×ÔÆô£ºµÇÂ¼ºóµÚÒ»¸öÒÔ×î¸ßÈ¨ÏÞ¾²Ä¬Æô¶¯
 powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0scripts\install_autostart.ps1"
 echo.
 pause

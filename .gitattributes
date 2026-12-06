@@ -1,0 +1,5 @@
+# 分发脚本的编码与换行必须原样保存，禁止 git 做任何转换：
+#   *.bat 为 GBK 编码（中文 Windows 的 cmd 依赖它）
+#   *.ps1 为带 BOM 的 UTF-8（PowerShell 5.1 依赖 BOM 识别编码）
+*.bat -text
+*.ps1 -text

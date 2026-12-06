@@ -1,4 +1,4 @@
-# 卸载「铲屎官」开机自启任务（等价于 install_autostart.ps1 -Remove）
+﻿# 卸载「铲屎官」开机自启任务（等价于 install_autostart.ps1 -Remove）
 
 $ErrorActionPreference = "Stop"
 $taskName = "铲屎官"
