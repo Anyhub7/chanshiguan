@@ -63,6 +63,8 @@ class Engine:
         window_provider: Callable[[], set[int] | None] | None = None,
     ) -> None:
         self.cfg = cfg
+        # app_children 与 manual_rules 合并后的规则表；配置重载时重建引擎生效
+        self._rules = cfg.effective_rules()
         self.store = store
         self.on_event = on_event
         self.degraded = degraded
@@ -512,7 +514,7 @@ class Engine:
                     continue
             if group.root_pid == info.pid:
                 continue
-            for rule in self.cfg.manual_rules:
+            for rule in self._rules:
                 if not rule.enabled:
                     continue
                 if not ownership.rule_matches_main(rule, group.root_name, group.root_exe):
@@ -867,7 +869,7 @@ class Engine:
 
             if group.status == GROUP_PENDING and not self.cfg.bind_rules_after_main_exit:
                 continue
-            for rule in self.cfg.manual_rules:
+            for rule in self._rules:
                 if not rule.enabled:
                     continue
                 if not ownership.rule_matches_main(rule, group.root_name, group.root_exe):

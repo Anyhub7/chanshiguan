@@ -105,6 +105,7 @@ def collect(cfg: Config, config_path: str, data_dir: str) -> dict[str, Any]:
         "single_process_ok": single_ok,
         "single_process_findings": findings,
         "windows_dir": windows_dir(),
+        "app_children": len(cfg.app_children),
         "manual_rules": len(cfg.manual_rules),
         "global_exclusions": len(cfg.global_exclusions),
     }
@@ -132,6 +133,7 @@ def format_report(info: dict[str, Any]) -> str:
         f"配置文件        : {info['config_path']}（存在：{'是' if info['config_exists'] else '否'}）",
         f"监护范围        : {'全系统' if not info['scope'] else '；'.join(info['scope'])}",
         f"手动关联规则    : {info['manual_rules']} 条",
+        f"应用子进程规则  : {info['app_children']} 条",
         f"全局排除        : {info['global_exclusions']} 项",
         f"单进程约束      : {'通过' if info['single_process_ok'] else '不通过'}",
     ]

@@ -88,6 +88,53 @@ def _as_bool(value: Any, default: bool) -> bool:
     return default
 
 
+def _directory_pattern(directory: str) -> str:
+    """把目录转成 glob：``D:\\App`` → ``D:\\App\\*``；已含通配符则原样保留。"""
+    directory = directory.strip().rstrip("\\/")
+    if not directory:
+        return ""
+    if "*" in directory or "?" in directory:
+        return directory
+    return directory + "\\*"
+
+
+@dataclass
+class AppChildren:
+    """一句话子进程规则：某个应用启动后，这些进程也归它管。
+
+    这是给日常维护准备的最简写法，只关心三件事：
+    - ``app``：主程序名（支持通配符）
+    - ``children``：属于它的子进程名列表（支持通配符）
+    - ``dir``：可选，只在"两份同款软件装在不同目录"时才需要填
+
+    内部会被展开成若干条 :class:`ManualRule`，判定与清理逻辑完全复用。
+    """
+
+    app: str = ""
+    children: list[str] = field(default_factory=list)
+    dir: str = ""
+    enabled: bool = True
+    note: str = ""
+
+    @staticmethod
+    def from_dict(data: dict) -> "AppChildren":
+        raw_children = data.get("children") or []
+        if isinstance(raw_children, str):
+            raw_children = [raw_children]
+        return AppChildren(
+            app=str(data.get("app") or ""),
+            children=[
+                str(x).strip() for x in raw_children if str(x).strip()
+            ],
+            dir=str(data.get("dir") or ""),
+            enabled=bool(data.get("enabled", True)),
+            note=str(data.get("note") or ""),
+        )
+
+    def to_dict(self) -> dict:
+        return dataclasses.asdict(self)
+
+
 @dataclass
 class ManualRule:
     """手动关联规则：把无法自动判定归属的残留进程绑定到某个应用。"""
@@ -152,6 +199,9 @@ class Config:
     enable_directory_same_origin: bool = True
     directory_origin_max_depth: int = 3
     launcher_whitelist: list[str] = field(default_factory=lambda: list(DEFAULT_LAUNCHERS))
+    # 日常维护用这个：{"app": "hexin.exe", "children": ["hexinhelper.exe"]}
+    app_children: list[AppChildren] = field(default_factory=list)
+    # 高级写法：需要精确到路径/多条件时使用；与 app_children 合并生效
     manual_rules: list[ManualRule] = field(default_factory=list)
     bind_rules_after_main_exit: bool = True
     # --- 清理行为 ---
@@ -182,6 +232,10 @@ class Config:
                 cfg.manual_rules = [
                     ManualRule.from_dict(r) for r in raw if isinstance(r, dict)
                 ]
+            elif item.name == "app_children":
+                cfg.app_children = [
+                    AppChildren.from_dict(r) for r in raw if isinstance(r, dict)
+                ]
             elif item.name == "app_exclusions":
                 cfg.app_exclusions = [
                     AppExclusion.from_dict(r) for r in raw if isinstance(r, dict)
@@ -207,9 +261,33 @@ class Config:
 
     def to_dict(self) -> dict:
         data = dataclasses.asdict(self)
+        data["app_children"] = [r.to_dict() for r in self.app_children]
         data["manual_rules"] = [r.to_dict() for r in self.manual_rules]
         data["app_exclusions"] = [r.to_dict() for r in self.app_exclusions]
         return data
+
+    # ---------- 规则合并 ----------
+
+    def effective_rules(self) -> list[ManualRule]:
+        """把 app_children 展开成 ManualRule，与 manual_rules 合并。"""
+        rules = list(self.manual_rules)
+        for index, spec in enumerate(self.app_children, start=1):
+            if not spec.enabled or not spec.app or not spec.children:
+                continue
+            main_path = _directory_pattern(spec.dir)
+            for child in spec.children:
+                rules.append(
+                    ManualRule(
+                        id=f"children-{index}-{child}",
+                        main_name=spec.app,
+                        main_path=main_path,
+                        target_name=child,
+                        target_path=main_path,
+                        enabled=True,
+                        note=spec.note or f"{spec.app} 的子进程",
+                    )
+                )
+        return rules
 
     # ---------- 读写 ----------
 
@@ -235,6 +313,17 @@ class Config:
     @classmethod
     def default(cls) -> "Config":
         cfg = cls()
+        # 最简写法示范：主程序退出时，这些辅助进程一起走。
+        # 带 dir 是为了和另一份同款软件区分；只有一份时 dir 可以留空。
+        cfg.app_children = [
+            AppChildren(
+                app="hexin.exe",
+                children=["hexinhelper.exe"],
+                dir=r"D:\Program Files\同花顺软件\同花顺\同花顺",
+                enabled=True,
+                note="同花顺（D 盘）辅助进程，跟随主程序退出",
+            )
+        ]
         # 两台同花顺各自带一个同名守护进程，靠目录区分，不能只按进程名匹配，
         # 否则 C 盘远航版退出时会把 D 盘同花顺的守护进程一起杀掉。
         cfg.manual_rules = [

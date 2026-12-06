@@ -100,7 +100,7 @@ powershell -ExecutionPolicy Bypass -File scripts\run_as_admin.ps1
 - **实时概览**：正在监护几个应用、共关联多少进程、今天清理了多少；
 - **工作日志**：'开始监护「X」 · PID 1234'、'「X」主进程已退出，即将清理残留'、'清理「X」· 已正常关闭'，按 重要/全部/清理/异常 过滤，可导出 CSV、可清空视图；
 - **进程视图**：当前在册的进程树（应用 → 成员进程 → PID → 归属依据）；
-- **功能配置**：只读展示当前生效配置与规则，提供“打开配置文件”“重新加载”；
+- **功能配置**：展示当前生效配置；**应用子进程**区块可直接添加、停用、删除规则（应用名 + 子进程名，可选目录），保存后立即生效；高级规则仍可“打开配置文件”编辑；
 - **关于**：版本、单进程说明、“关闭窗口不退出”的提示。
 
 关闭窗口 = 隐藏到托盘；真正退出请在托盘菜单选“退出”。
@@ -173,7 +173,46 @@ powershell -ExecutionPolicy Bypass -File scripts\run_as_admin.ps1
 | `protected_processes` | 见文件 | 系统进程，永不建组、永不清理 |
 | `global_exclusions` | `explorer.exe`、`dwm.exe` | 用户可编辑的全局排除，支持通配符 |
 | `app_exclusions` | `[]` | 组内独立排除：`{app, process, note}`，命中的成员留在组内但不清理 |
-| `manual_rules` | 2 条启用规则 | 手动关联规则：`{id, main_name, main_path, target_name, target_path, enabled, note}` |
+| `app_children` | 1 条示例 | **日常维护用**：`{app, children, dir, enabled, note}`，只写应用名和子进程名即可 |
+| `manual_rules` | 2 条启用规则 | **高级写法**：`{id, main_name, main_path, target_name, target_path, enabled, note}`，与 `app_children` 合并生效 |
+
+### 应用子进程（推荐）
+
+大多数情况只需要回答一个问题：**这个软件退出时，哪些进程也该跟着走？**
+
+```json
+"app_children": [
+  {
+    "app": "hexin.exe",
+    "children": ["hexinhelper.exe", "updater.exe"]
+  }
+]
+```
+
+就这样，两个字段。含义：`hexin.exe` 启动后，`hexinhelper.exe` 和 `updater.exe` 都算它的成员；`hexin.exe` 退出时一起清理。
+
+| 字段 | 必填 | 说明 |
+| --- | --- | --- |
+| `app` | 是 | 主程序名，支持 `*` 通配（`hexin*.exe`）。写进程名或入口文件名都行 |
+| `children` | 是 | 子进程名列表，支持 `*` 通配 |
+| `dir` | 否 | 只有同一款软件装了两份（如 C 盘远航版 + D 盘同花顺）才需要填；填了之后主程序和子进程都必须在该目录下 |
+| `enabled` | 否 | 默认 `true` |
+| `note` | 否 | 备注，只用于展示 |
+
+**界面里也能改**：功能配置页 → 应用子进程 → 填应用名、子进程（逗号分隔）、目录（可空）→ 添加规则。每行可停用或删除，保存后立即生效，不用重启。配置文件仍然是唯一事实来源。
+
+只有下面这些情况才需要 `dir`：
+
+```json
+"app_children": [
+  { "app": "happ.exe", "children": ["hxdaemonprocess.exe"], "dir": "C:\\同花顺远航版\\bin" },
+  { "app": "hexin.exe", "children": ["hxdaemonprocess.exe"], "dir": "D:\\Program Files\\同花顺软件\\同花顺\\同花顺" }
+]
+```
+
+两份软件各带一个同名的 `hxdaemonprocess.exe`，不填目录就会互相误伤，填了就各自隔离。
+
+### 高级关联规则
 | `log_retention_days` | `30` | 日志保留天数 |
 | `keep_closed_groups` | `50` | 内存中保留的已归档组数量 |
 
@@ -204,6 +243,8 @@ powershell -ExecutionPolicy Bypass -File scripts\run_as_admin.ps1
 
 规则字段规则：填写的字段都必须命中（AND），未填的字段不限制；名称与路径均支持 `*`、`?` 通配，大小写不敏感。只写 `target_name` 不写路径是典型的误伤写法——同名进程在不同安装目录下会被当成同一个。
 
+`app_children` 会被自动展开成这类规则（`id` 形如 `children-1-hexinhelper.exe`），所以两者可以共存：日常用 `app_children`，需要精确控制路径或多条件时再写 `manual_rules`。
+
 ### 资源占用
 
 默认扫描间隔 1.5 秒。实测空载（约 200 个进程在跑、界面开着、无应用启停）：
@@ -228,13 +269,13 @@ powershell -ExecutionPolicy Bypass -File scripts\run_as_admin.ps1
 
 ## 六、已知限制
 
-1. **跨进程注入、独立全局服务**：进程既不是应用子进程，又不在应用目录下，也无规则绑定，则无法判定归属，不会自动清理（日志标记为不监护）。这是设计边界，用 `manual_rules` 补齐。
+1. **跨进程注入、独立全局服务**：进程既不是应用子进程，又不在应用目录下，也无规则绑定，则无法判定归属，不会自动清理（日志标记为不监护）。这是设计边界，用 `app_children` 补一条规则即可。
 2. **受保护进程**：即使管理员权限，个别系统级进程也无法结束，日志记录 `access_denied`，不阻塞其他清理。
 3. **计划任务/Windows 服务**：由服务控制管理器拉起的进程不受本工具托管。
 4. **不处理窗口内提示**：向残留进程发 `WM_CLOSE` 时，如果它弹了“是否保存”对话框，会在超时后被强制结束。默认只在主进程已退出后清理残留，一般无窗口。
 5. **多用户会话**：按当前会话可见的进程工作，不跨登录会话。
 6. **只监护有窗口的应用**：启动后完全隐藏、始终没有可见窗口的程序不会被建组；托盘程序重新显示窗口时会补建组。
-7. **主窗口属于子进程的框架**：部分 Chromium/Electron 应用主进程无窗口，组根会落在持有窗口的子进程上；同目录残留仍能清理，跨目录的守护进程用 `manual_rules` 绑定。
+7. **主窗口属于子进程的框架**：部分 Chromium/Electron 应用主进程无窗口，组根会落在持有窗口的子进程上；同目录残留仍能清理，跨目录的守护进程用 `app_children` 一条规则就能绑定。
 
 ## 七、目录结构
 
@@ -281,7 +322,7 @@ chanshiguan/
 & .\scripts\acceptance.ps1
 ```
 
-当前结果：单元测试 70 项全部通过；端到端 24 项中 23 项通过，1 项（管理员权限）因执行环境为普通权限标记为“受限”，可在管理员环境复核。详见 `docs/验收报告.md`。
+当前结果：单元测试 75 项全部通过；端到端 27 项中 26 项通过，1 项（管理员权限）因执行环境为普通权限标记为“受限”，可在管理员环境复核。详见 `docs/验收报告.md`。
 
 ## 九、许可
 

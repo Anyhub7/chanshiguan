@@ -20,7 +20,7 @@ from PIL import Image, ImageTk
 
 from . import __version__
 from .branding import png_bytes
-from .config import Config
+from .config import AppChildren, Config
 from .engine import Engine
 from .humanize import LEVELS, LogTranslator
 from .paths import DEFAULT_DATA_DIR
@@ -643,13 +643,39 @@ class Dashboard:
             tk.Label(row, text=label, bg=CARD, fg=MUTED, font=font(9), width=18, anchor="w").pack(side="left")
             tk.Label(row, text=value, bg=CARD, fg=TEXT, font=font(10), anchor="w").pack(side="left")
 
-        self._section("手动关联规则")
+        self._section("应用子进程")
+        self._hint(
+            "某个软件退出时，把它的辅助进程一起清掉。只填应用名和子进程名即可；"
+            "只有同名软件装了两份（例如 C 盘远航版、D 盘同花顺）时才需要填目录。"
+        )
+        if not self.cfg.app_children:
+            self._hint("暂无规则，可在下方添加")
+        for index, spec in enumerate(self.cfg.app_children):
+            self._children_row(index, spec)
+
+        editor = tk.Frame(self.config_inner, bg=CARD2)
+        editor.pack(fill="x", pady=(10, 4), ipady=8)
+        self.child_app_var = tk.StringVar()
+        self.child_names_var = tk.StringVar()
+        self.child_dir_var = tk.StringVar()
+        self._field(editor, "应用名", self.child_app_var, "例如 hexin.exe（支持 * 通配）")
+        self._field(
+            editor, "子进程", self.child_names_var, "多个用逗号分隔，例如 hexinhelper.exe, updater.exe"
+        )
+        self._field(editor, "目录", self.child_dir_var, "可选，同名软件装两份时才填；留空表示同名即匹配")
+        row = tk.Frame(editor, bg=CARD2)
+        row.pack(fill="x", padx=14, pady=(8, 2))
+        self._button(row, "添加规则", self._add_app_children, accent=True).pack(side="left")
+
+        self._section("高级关联规则")
         if not self.cfg.manual_rules:
-            self._hint("暂无规则")
+            self._hint("暂无")
         for rule in self.cfg.manual_rules:
             target = rule.target_path or rule.target_name or "（未指定）"
             state = "启用" if rule.enabled else "停用"
             self._rule_row(rule.id, f"{state} · {target}")
+        self._hint("需要精确到路径或多条件时，直接编辑 config.json 的 manual_rules；"
+                   "上面的应用子进程会自动合并生效。")
 
         self._section("组内排除")
         if not self.cfg.app_exclusions:
@@ -678,6 +704,105 @@ class Dashboard:
         row.pack(fill="x", pady=3)
         tk.Label(row, text=rule_id, bg=CARD, fg="#93c5fd", font=font(9), width=24, anchor="w").pack(side="left")
         tk.Label(row, text=detail, bg=CARD, fg=MUTED, font=font(9), anchor="w").pack(side="left")
+
+    # ---------------------------------------------------------- 应用子进程编辑
+
+    def _children_row(self, index: int, spec: Any) -> None:
+        row = tk.Frame(self.config_inner, bg=CARD)
+        row.pack(fill="x", pady=3)
+        self._button(
+            row,
+            "启用" if spec.enabled else "停用",
+            lambda i=index: self._toggle_app_children(i),
+        ).pack(side="left")
+        text = f"{spec.app or '（未填应用）'}  →  {'、'.join(spec.children) or '（未填子进程）'}"
+        tk.Label(row, text=text, bg=CARD, fg=TEXT, font=font(9), anchor="w").pack(
+            side="left", padx=10
+        )
+        if spec.dir:
+            tk.Label(
+                row, text=spec.dir, bg=CARD, fg=MUTED, font=font(8), anchor="w"
+            ).pack(side="left")
+        self._button(row, "删除", lambda i=index: self._delete_app_children(i)).pack(
+            side="right"
+        )
+
+    def _field(
+        self,
+        parent: tk.Widget,
+        label: str,
+        var: tk.StringVar,
+        hint: str,
+    ) -> None:
+        row = tk.Frame(parent, bg=CARD2)
+        row.pack(fill="x", padx=14, pady=3)
+        tk.Label(row, text=label, bg=CARD2, fg=MUTED, font=font(9), width=7, anchor="w").pack(
+            side="left"
+        )
+        entry = tk.Entry(
+            row,
+            textvariable=var,
+            bg=BG,
+            fg=TEXT,
+            insertbackground=TEXT,
+            relief="flat",
+            bd=0,
+            width=34,
+            font=font(9),
+        )
+        entry.pack(side="left", ipady=4, padx=(0, 10))
+        tk.Label(row, text=hint, bg=CARD2, fg=MUTED, font=font(8), anchor="w").pack(
+            side="left"
+        )
+
+    def _apply_app_children(self, mutate: Any) -> None:
+        """读取磁盘上的最新配置、改 app_children、写回并重启监护。"""
+        try:
+            fresh = Config.load(self.config_path)
+        except Exception as exc:
+            messagebox.showerror("配置读取失败", str(exc), parent=self.root)
+            return
+        mutate(fresh.app_children)
+        try:
+            fresh.save(self.config_path)
+        except Exception as exc:
+            messagebox.showerror("配置保存失败", str(exc), parent=self.root)
+            return
+        self.cfg = fresh
+        self._stop_engine()
+        self._start_engine()
+        self._render_config()
+        self._append_log("配置已保存，监护已按新配置重启", "info")
+
+    def _add_app_children(self) -> None:
+        app = self.child_app_var.get().strip()
+        raw = self.child_names_var.get().strip()
+        directory = self.child_dir_var.get().strip()
+        children = [item.strip() for item in raw.replace("，", ",").split(",") if item.strip()]
+        if not app or not children:
+            messagebox.showwarning(
+                "还差一点", "应用名和子进程都要填，子进程多个用逗号分隔。", parent=self.root
+            )
+            return
+        self._apply_app_children(
+            lambda specs: specs.append(
+                AppChildren(app=app, children=children, dir=directory, enabled=True)
+            )
+        )
+
+    def _toggle_app_children(self, index: int) -> None:
+        def mutate(specs: list) -> None:
+            if 0 <= index < len(specs):
+                specs[index].enabled = not specs[index].enabled
+
+        self._apply_app_children(mutate)
+
+    def _delete_app_children(self, index: int) -> None:
+        def mutate(specs: list) -> None:
+            if 0 <= index < len(specs):
+                specs.pop(index)
+
+        self._apply_app_children(mutate)
 
     def open_config(self) -> None:
         try:

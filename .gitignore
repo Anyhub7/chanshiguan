@@ -7,10 +7,7 @@ __pycache__/
 
 # 运行时数据（配置、日志、导出）
 data/
-data_e2e/
-data_gui*/
-data_smoke*/
-data_exe/
+data_*/
 *.db
 *.log
 acc_out.txt

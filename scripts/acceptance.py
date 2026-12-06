@@ -106,6 +106,7 @@ def start_agent(data_dir: Path, config: Path, duration: int = 60) -> subprocess.
     log_file = open(log_path, "w", encoding="utf-8")
     cmd = [
         str(BASE_PY),
+        "-u",
         "-m",
         "chanshiguan",
         "--config",
@@ -443,6 +444,64 @@ def scenario_manual_rule() -> None:
         record(
             "AC-07 规则残留清理",
             "主进程退出后，规则绑定的残留进程被清理",
+            cleaned,
+            f"守护进程 {daemon_pid} 存活状态={alive(daemon_pid)}",
+        )
+    finally:
+        kill_quiet(app)
+        kill_quiet(daemon)
+        stop_agent(agent)
+
+
+def scenario_app_children() -> None:
+    """S20：最简配置 app_children 绑定并清理不同目录的子进程。"""
+    data = prepare("s20")
+    cfg = write_config(
+        data,
+        app_children=[
+            {
+                "app": "fake_app.py",
+                "children": ["fake_daemon.py"],
+                "note": "验收：一行式子进程规则",
+            }
+        ],
+    )
+    agent = start_agent(data, cfg)
+    app = None
+    daemon = None
+    try:
+        wait_for(lambda: bool(events(data, "agent_start")), 15)
+        app_record = data / "app.json"
+        app = start_script(FIXTURES / "appA" / "fake_app.py", "--record", str(app_record))
+        app_info = wait_json(app_record)
+        wait_for(lambda: bool(events(data, "group_created", app_info["main"])), 15)
+
+        daemon_record = data / "daemon.json"
+        daemon = start_script(
+            FIXTURES / "daemon" / "fake_daemon.py", "--record", str(daemon_record)
+        )
+        daemon_pid = wait_json(daemon_record)["pid"]
+
+        bound = wait_for(
+            lambda: any(
+                e["basis"] == "rule"
+                for e in events(data, "member_joined", daemon_pid)
+            ),
+            15,
+        )
+        record(
+            "AC-26 应用子进程规则",
+            "只写应用名和子进程名，也能把不同目录、无父子关系的进程绑定进组",
+            bound,
+            f"守护进程 {daemon_pid} 归属依据 rule={bound}",
+        )
+
+        app.terminate()
+        app.wait(timeout=10)
+        cleaned = wait_for(lambda: not alive(daemon_pid), 15)
+        record(
+            "AC-27 应用子进程清理",
+            "app_children 绑定的进程随主进程退出被清理",
             cleaned,
             f"守护进程 {daemon_pid} 存活状态={alive(daemon_pid)}",
         )
@@ -1002,14 +1061,25 @@ def scenario_windowed_child() -> None:
 
         app.terminate()
         app.wait(timeout=10)
-        cleaned = wait_for(lambda: not alive(child_pid), 20)
+        # 以"清理结果落库"为准，而不是子进程是否消失：
+        # 子进程可能因其他原因先退出，只有 cleanup_result 才能证明是铲屎官清理的。
+        cleaned = wait_for(
+            lambda: bool(
+                [e for e in events(data, "cleanup_result") if e["pid"] == child_pid]
+            ),
+            20,
+        )
         results = [e for e in events(data, "cleanup_result") if e["pid"] == child_pid]
         record(
             "AC-24 附属窗口进程清理",
             "父子依据的附属进程即使拥有可见窗口，主进程退出后也会被清理",
-            grouped and joined and cleaned and bool(results),
+            grouped
+            and joined
+            and cleaned
+            and bool(results)
+            and not alive(child_pid),
             f"主进程 {main_pid} 建组={grouped}，子进程 {child_pid} 入组={joined}、"
-            f"已清理={cleaned}、结果={[r['result'] for r in results]}",
+            f"清理记录={[r['result'] for r in results]}、仍存活={alive(child_pid)}",
         )
     finally:
         kill_tree(app)
@@ -1252,6 +1322,7 @@ def main() -> int:
         ("S17 分发脚本编码", scenario_script_encoding),
         ("S18 附属窗口进程清理", scenario_windowed_child),
         ("S19 数据目录位置", scenario_data_dir),
+        ("S20 应用子进程规则", scenario_app_children),
     ]
     for title, func in scenarios:
         print(f"\n--- {title} ---")

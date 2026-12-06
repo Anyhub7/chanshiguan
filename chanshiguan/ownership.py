@@ -26,24 +26,35 @@ from .winutil import (
 MIN_ROOT_DEPTH = 2
 
 
-def match_any_pattern(name: str, path: str, pattern_name: str, pattern_path: str) -> bool:
-    """名称或路径至少一个非空，且填写的维度都命中才算匹配。"""
+def _entry_matches(name: str, path: str, pattern_name: str, pattern_path: str) -> bool:
+    """名称维度同时接受进程名与入口文件名（脚本类进程的进程名是解释器）。"""
     if not pattern_name and not pattern_path:
         return False
-    if pattern_name and not glob_match(name, pattern_name):
-        return False
+    if pattern_name:
+        entry_name = path.replace("/", "\\").rsplit("\\", 1)[-1]
+        if not (
+            glob_match(name, pattern_name)
+            or (entry_name and glob_match(entry_name, pattern_name))
+        ):
+            return False
     if pattern_path and not glob_match(path, pattern_path):
         return False
     return True
 
 
 def rule_matches_main(rule: ManualRule, root_name: str, root_path: str) -> bool:
-    return match_any_pattern(root_name, root_path, rule.main_name, rule.main_path)
+    """主程序匹配：名称既可以是进程名，也可以是入口文件名（脚本类适用）。"""
+    return _entry_matches(
+        root_name, root_path, rule.main_name, rule.main_path
+    )
 
 
 def rule_matches_target(rule: ManualRule, info: ProcessInfo) -> bool:
-    return match_any_pattern(
-        info.name, info.effective_path or info.exe, rule.target_name, rule.target_path
+    return _entry_matches(
+        info.name,
+        info.effective_path or info.exe,
+        rule.target_name,
+        rule.target_path,
     )
 
 

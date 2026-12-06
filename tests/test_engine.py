@@ -7,7 +7,7 @@ import tempfile
 import unittest
 from unittest import mock
 
-from chanshiguan.config import Config, ManualRule
+from chanshiguan.config import AppChildren, Config, ManualRule
 from chanshiguan.engine import Engine
 from chanshiguan.models import ProcessInfo
 from chanshiguan.store import EventStore
@@ -52,6 +52,10 @@ class EngineScenarioTest(unittest.TestCase):
     def scan(self, procs, now):
         with mock.patch("chanshiguan.engine.iter_processes", return_value=list(procs)):
             self.engine.scan_once(now=now)
+
+    def rebuild(self) -> None:
+        """改动 cfg 的规则后重建引擎，等同于界面上的「重新加载」。"""
+        self.engine = Engine(self.cfg, self.store, window_provider=lambda: None)
 
     def events(self, name):
         return self.store.by_event(name, limit=200)
@@ -139,6 +143,7 @@ class EngineScenarioTest(unittest.TestCase):
                 enabled=True,
             )
         ]
+        self.rebuild()
         app = make(1000, 500, "fake_app.exe", r"E:\Apps\Foo\fake_app.exe", 100.0)
         daemon = make(
             1200, 8888, "fake_daemon.exe", r"E:\Apps\Other\fake_daemon.exe", 100.3
@@ -163,6 +168,7 @@ class EngineScenarioTest(unittest.TestCase):
         self.cfg.manual_rules = [
             ManualRule(id="r1", main_name="fake_app.exe", target_name="fake_daemon.exe")
         ]
+        self.rebuild()
         app = make(1000, 500, "fake_app.exe", r"E:\Apps\Foo\fake_app.exe", 100.0)
         daemon = make(
             1200, 8888, "fake_daemon.exe", r"E:\Apps\Other\fake_daemon.exe", 101.2
@@ -178,6 +184,30 @@ class EngineScenarioTest(unittest.TestCase):
         self.assertIn(1200, members)
         self.assertEqual(members[1200]["basis"], "rule")
 
+        with mock.patch(
+            "chanshiguan.engine.terminate_process", return_value="terminated"
+        ) as term:
+            self.scan([CMD, daemon], 103.0)
+        self.assertEqual(term.call_args.args[0], 1200)
+
+    def test_app_children_rule_binds_and_cleans(self):
+        """简写的 app_children 必须真的被引擎使用（而不只是写进配置）。"""
+        self.cfg.app_children = [
+            AppChildren(app="fake_app.exe", children=["fake_daemon.exe"])
+        ]
+        self.rebuild()
+        app = make(1000, 500, "fake_app.exe", r"E:\Apps\Foo\fake_app.exe", 100.0)
+        daemon = make(
+            1200, 8888, "fake_daemon.exe", r"E:\Apps\Other\fake_daemon.exe", 100.3
+        )
+
+        self.scan([CMD, app, daemon], 100.0)
+        members = {
+            m["pid"]: m for m in self.engine.snapshot_state()[0]["members"]
+        }
+        self.assertEqual(members[1200]["basis"], "rule")
+
+        self.scan([CMD, daemon], 101.0)
         with mock.patch(
             "chanshiguan.engine.terminate_process", return_value="terminated"
         ) as term:

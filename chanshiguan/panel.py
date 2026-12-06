@@ -157,7 +157,18 @@ class Panel(threading.Thread):
         self.say("\n".join(lines))
 
     def cmd_rules(self) -> None:
-        lines = ["手动关联规则："]
+        lines = ["应用子进程（主程序退出时一起清理）："]
+        if not self.cfg.app_children:
+            lines.append("  （空）")
+        for spec in self.cfg.app_children:
+            state = "启用" if spec.enabled else "禁用"
+            where = f" 目录={spec.dir}" if spec.dir else ""
+            lines.append(
+                f"  - [{state}] {spec.app or '*'} -> "
+                f"{'、'.join(spec.children) or '*'}{where}  {spec.note}"
+            )
+        lines.append("")
+        lines.append("高级关联规则：")
         if not self.cfg.manual_rules:
             lines.append("  （空）")
         for rule in self.cfg.manual_rules:

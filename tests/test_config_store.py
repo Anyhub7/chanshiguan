@@ -7,7 +7,7 @@ import os
 import tempfile
 import unittest
 
-from chanshiguan.config import AppExclusion, Config, ManualRule
+from chanshiguan.config import AppChildren, AppExclusion, Config, ManualRule
 from chanshiguan.models import ProcessInfo
 from chanshiguan.store import EventStore
 
@@ -101,6 +101,66 @@ class ConfigTest(unittest.TestCase):
             fp.write("{not json")
         with self.assertRaises(json.JSONDecodeError):
             Config.load(self.path)
+
+    def test_app_children_round_trip(self):
+        """最简写法：只写应用名和子进程名，能存能读。"""
+        cfg = Config()
+        cfg.app_children = [
+            AppChildren(app="hexin.exe", children=["hexinhelper.exe", "updater.exe"])
+        ]
+        cfg.save(self.path)
+
+        loaded = Config.load(self.path)
+        self.assertEqual(loaded.app_children[0].app, "hexin.exe")
+        self.assertEqual(loaded.app_children[0].children, ["hexinhelper.exe", "updater.exe"])
+        self.assertEqual(loaded.app_children[0].dir, "")
+
+    def test_app_children_expands_to_rules(self):
+        """一条 app_children 展开成多条规则，且 dir 会拼成目录通配。"""
+        from chanshiguan import ownership
+
+        cfg = Config()
+        cfg.app_children = [
+            AppChildren(
+                app="hexin.exe",
+                children=["hexinhelper.exe", "updater.exe"],
+                dir=r"D:\Program Files\同花顺软件\同花顺\同花顺",
+            )
+        ]
+        rules = {r.target_name: r for r in cfg.effective_rules()}
+        self.assertEqual(set(rules), {"hexinhelper.exe", "updater.exe"})
+
+        rule = rules["hexinhelper.exe"]
+        self.assertEqual(rule.main_name, "hexin.exe")
+        self.assertEqual(rule.main_path, r"D:\Program Files\同花顺软件\同花顺\同花顺\*")
+
+        root = r"D:\Program Files\同花顺软件\同花顺\同花顺\hexin.exe"
+        target = _proc(r"D:\Program Files\同花顺软件\同花顺\同花顺\hexinhelper.exe")
+        other = _proc(r"C:\同花顺远航版\bin\hexinhelper.exe")
+        self.assertTrue(ownership.rule_matches_main(rule, "hexin.exe", root))
+        self.assertTrue(ownership.rule_matches_target(rule, target))
+        self.assertFalse(ownership.rule_matches_target(rule, other))
+
+    def test_app_children_without_dir_matches_by_name(self):
+        from chanshiguan import ownership
+
+        cfg = Config()
+        cfg.app_children = [AppChildren(app="foo.exe", children=["bar.exe"])]
+        rule = cfg.effective_rules()[0]
+        self.assertEqual(rule.main_path, "")
+        self.assertTrue(
+            ownership.rule_matches_main(rule, "foo.exe", r"C:\Anywhere\foo.exe")
+        )
+        self.assertTrue(ownership.rule_matches_target(rule, _proc(r"D:\Else\bar.exe")))
+
+    def test_disabled_or_empty_app_children_is_ignored(self):
+        cfg = Config()
+        cfg.app_children = [
+            AppChildren(app="a.exe", children=["b.exe"], enabled=False),
+            AppChildren(app="", children=["c.exe"]),
+            AppChildren(app="d.exe", children=[]),
+        ]
+        self.assertEqual(cfg.effective_rules(), [])
 
 
 class StoreTest(unittest.TestCase):
