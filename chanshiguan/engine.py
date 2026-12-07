@@ -156,6 +156,16 @@ class Engine:
                 detail=f"剩余活跃进程组 {len(active)} 个（退出时不清理，交由下次启动接管）",
             )
 
+    def refresh_rules(self, cfg: Config) -> None:
+        """界面改了配置后原地生效：不重启引擎，已建的组与日志都不中断。"""
+        with self._lock:
+            self.cfg = cfg
+            self._rules = cfg.effective_rules()
+            self._evaluated.clear()
+            self._exclusion.clear()
+            if self.resources is not None:
+                self.resources.refresh_rules(cfg)
+
     # ---------------------------------------------------------------- 单轮扫描
 
     def scan_once(self, now: float | None = None) -> None:

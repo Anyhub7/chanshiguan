@@ -2024,10 +2024,10 @@ def scenario_gui_resource() -> None:
 
         record(
             "AC-48 资源管控界面",
-            "界面列出所有非系统进程与应用组，可新建/删除资源规则、切换总开关，小窗口下配置区完整可见",
+            "界面列出所有非系统进程与应用组，点行载入后可保存/删除资源规则、切换总开关，小窗口下配置区完整可见",
             created and listed and toggled and restored and deleted and editor_visible and procs_listed
             and table_visible,
-            f"新建={created}（KPI {kpi_text}）；列表可见={listed}；"
+            f"保存规则={created}（KPI {kpi_text}）；列表可见={listed}；"
             f"关闭开关={toggled}（{pill}）；重新开启={restored}；删除={deleted}；"
             f"小窗口配置区可见={editor_visible}（高 {editor.winfo_height()}px）；"
             f"小窗口表格可见={table_visible}（高 {app.res_tree.winfo_height()}px）；"
@@ -2115,6 +2115,85 @@ def scenario_resource_table_ux() -> None:
             stable and merged and counted and desc_ok and asc_ok and arrow_desc and arrow_asc and metric_ok,
             f"顺序稳定={stable}（{len(first)} 行）；同名合并={merged}（进程 {len(names)} 行）；"
             f"按内存降序={desc_ok}（箭头 {arrow_desc}）；升序={asc_ok}（箭头 {arrow_asc}）；{metric_note}",
+        )
+    finally:
+        app.quit()
+
+
+def scenario_resource_editor_flow() -> None:
+    """S35：点行即载入、输入不被刷新覆盖、保存原地生效、任意尺寸按钮可见且无横向溢出（AC-58）。"""
+    data = prepare("s35")
+    cfg = write_config(data)
+    if str(PROJECT) not in sys.path:
+        sys.path.insert(0, str(PROJECT))
+    os.environ["CHANSHIGUAN_INSTANCE_TAG"] = f"gui-resource-flow-{os.getpid()}"
+    from chanshiguan.config import Config
+    from chanshiguan.gui import Dashboard
+
+    conf = Config.load(str(cfg))
+    app = Dashboard(conf, str(cfg), str(data), degraded=True, start_hidden=True)
+    try:
+        app.root.deiconify()
+        app._nav("resource")
+        app.root.update()
+        deadline = time.time() + 8
+        while time.time() < deadline and not app.res_tree.get_children():
+            app._refresh_resource_page()
+            app.root.update()
+            time.sleep(0.3)
+        rows = app.res_tree.get_children()
+        if not rows:
+            record("AC-58 资源页编辑流", "点行即载入、输入不被覆盖、保存原地生效、任意尺寸可用",
+                   False, "列表为空，无法验证")
+            return
+        app.res_tree.selection_set(rows[0])
+        app.root.update()
+        loaded_app = app.res_app_var.get().strip()
+        auto_loaded = bool(loaded_app)
+
+        app.res_cpu_var.set("3")
+        app.res_mem_var.set("10")
+        for _ in range(3):
+            app._refresh_resource_page()
+            app.root.update()
+            time.sleep(0.4)
+        kept = app.res_mem_var.get().strip() == "10" and app.res_cpu_var.get().strip() == "3"
+
+        engine_before = id(app.engine)
+        app._save_resource_rule()
+        app.root.update()
+        engine_after = id(app.engine)
+        saved_rules = json.loads(Path(cfg).read_text(encoding="utf-8")).get("resource_rules") or []
+        effective = bool(saved_rules) and saved_rules[-1]["mem_mb"] == 10
+        no_restart = engine_before == engine_after
+        live = bool(app.engine and app.engine.resources and app.engine.resources.rules)
+
+        # 尺寸自适应：按钮常驻可见、列宽合计不超过可视宽度（无横向滚动）
+        sizes: list[str] = []
+        layout_ok = True
+        for size in ("880x600", "1040x700", "1280x820"):
+            app.root.geometry(size)
+            for _ in range(3):
+                app.root.update()
+            time.sleep(0.2)
+            app.root.update()
+            widths = sum(int(app.res_tree.column(c, "width")) for c in app.res_tree["displaycolumns"])
+            buttons = [
+                w for frame in app.res_editor_card.winfo_children()
+                for w in frame.winfo_children() if w.winfo_class() == "Button"
+            ]
+            buttons_visible = bool(buttons) and all(b.winfo_ismapped() for b in buttons)
+            fit = widths <= app.res_tree.winfo_width() + 2
+            layout_ok = layout_ok and buttons_visible and fit
+            sizes.append(f"{size}: 列宽 {widths}/可视 {app.res_tree.winfo_width()}、按钮可见={buttons_visible}")
+
+        record(
+            "AC-58 资源页编辑流",
+            "点行自动载入规则；输入值不被刷新覆盖；保存后配置写入且引擎原地换规则不重启；"
+            "880×600 起任意尺寸按钮可见、列宽自适应无横向滚动",
+            auto_loaded and kept and effective and no_restart and live and layout_ok,
+            f"自动载入={auto_loaded}（{loaded_app}）；输入保持={kept}；保存生效={effective}；"
+            f"引擎未重启={no_restart}；规则已进引擎={live}；布局={'；'.join(sizes)}",
         )
     finally:
         app.quit()
@@ -2221,6 +2300,7 @@ def main() -> int:
         ("S32 管控自身开销", scenario_resource_performance),
         ("S33 资源管控界面", scenario_gui_resource),
         ("S34 资源页排序与口径", scenario_resource_table_ux),
+        ("S35 资源页编辑流", scenario_resource_editor_flow),
     ]
     for title, func in scenarios:
         print(f"\n--- {title} ---")
@@ -2239,3 +2319,4 @@ def main() -> int:
 
 if __name__ == "__main__":
     raise SystemExit(main())
+

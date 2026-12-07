@@ -861,6 +861,58 @@ class ResourceManager:
         self.throttler.clear_all()
         self.gpu.stop()
 
+    def refresh_rules(self, cfg: Config) -> None:
+        """规则改动后原地换一套规则，不重启引擎、不丢已建的组。
+
+        先撤掉旧的硬限/后台降级，再按新规则重新匹配并施加，1 个扫描周期内生效。
+        """
+        self.cfg = cfg
+        self.enabled = bool(cfg.resource_control_enabled)
+        self.rules = list(cfg.resource_rules)
+        self._denied.clear()
+        self._warn_at.clear()
+        for state in list(self._states.values()):
+            if not self.enabled:
+                self._reset_state(state)
+                state.rule = None
+                continue
+            rule = policy.match_rule(self.rules, state.name, state.exe)
+            if rule is state.rule or (
+                rule is not None
+                and state.rule is not None
+                and policy.describe(rule) == policy.describe(state.rule)
+            ):
+                state.rule = rule
+                continue
+            self._reset_state(state)
+            state.rule = rule
+            if rule is None:
+                continue
+            if policy.needs_gpu(rule):
+                self._gpu_wanted = True
+                self.gpu.ensure_started()
+            self._apply_limits(state)
+            if rule.background:
+                for pid in [state.root_pid, *state.assigned]:
+                    self._soft(state, pid)
+        if self._gpu_wanted:
+            self.gpu.ensure_started()
+
+    def _reset_state(self, state: _State) -> None:
+        """撤销对一个状态施加过的限制（不注销状态本身），用于换规则时重来。"""
+        if state.throttling:
+            state.throttled += self.throttler.clear_job(state.gid)
+            state.throttling = False
+        if state.job is not None:
+            state.job.close()
+            state.job = None
+        for pid in list(state.background_pids):
+            clear_background(pid)
+        state.background_pids.clear()
+        state.assigned.clear()
+        state.cpu_rate = state.mem_bytes = 0
+        self.metrics.forget([state.root_pid])
+
     # ---------- 未归组的独立进程 ----------
 
     def _sync_processes(self, active: list, procs: dict) -> None:

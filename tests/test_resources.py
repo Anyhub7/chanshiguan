@@ -232,6 +232,95 @@ class ManagerTests(unittest.TestCase):
         manager.tick({}, {}, now=time.time() + 1)
         self.assertNotIn(-own, manager._states)
 
+    def test_refresh_rules_reapplies_without_restart(self) -> None:
+        """改规则后原地重施：旧 Job 关闭、新上限生效、不重建进程组。"""
+        from types import SimpleNamespace
+        from unittest import mock
+
+        class _FakeJob:
+            instances: list["_FakeJob"] = []
+
+            def __init__(self) -> None:
+                self.assigned: list[int] = []
+                self.closed = False
+                self.limits: tuple[int, int] = (0, 0)
+                _FakeJob.instances.append(self)
+
+            def apply(self, cpu_rate: int, mem_total_bytes: int) -> tuple[bool, str]:
+                self.limits = (cpu_rate, mem_total_bytes)
+                return True, ""
+
+            def assign(self, pid: int) -> tuple[bool, int]:
+                self.assigned.append(pid)
+                return True, 0
+
+            def close(self) -> None:
+                self.closed = True
+
+        manager, _logs = self._manager([rule(app="Grp.exe", cpu_percent=5, background=False)])
+        group = SimpleNamespace(
+            gid=5,
+            root_name="Grp.exe",
+            root_exe=r"E:\G\Grp.exe",
+            root_pid=4321,
+            members={4321: SimpleNamespace(pid=4321)},
+            status="active",
+        )
+        with mock.patch("chanshiguan.resources.JobControl", _FakeJob):
+            manager.on_group(group)
+            first = manager._states[5].job
+            self.assertIsNotNone(first)
+            fresh = Config.default()
+            fresh.resource_rules = [rule(app="Grp.exe", cpu_percent=40, mem_mb=800, background=False)]
+            fresh.normalize()
+            manager.refresh_rules(fresh)
+        state = manager._states[5]
+        self.assertIsNotNone(state.job)
+        self.assertIsNot(state.job, first)
+        self.assertTrue(first.closed)
+        self.assertEqual(state.cpu_rate, 4000)
+        self.assertEqual(state.mem_bytes, 800 * 1024 * 1024)
+        self.assertEqual(state.assigned, {4321})
+
+    def test_refresh_rules_can_disable_control(self) -> None:
+        """总开关关掉后，已有状态的上限要被撤销。"""
+        from types import SimpleNamespace
+        from unittest import mock
+
+        class _FakeJob:
+            def __init__(self) -> None:
+                self.closed = False
+
+            def apply(self, cpu_rate: int, mem_total_bytes: int) -> tuple[bool, str]:
+                return True, ""
+
+            def assign(self, pid: int) -> tuple[bool, int]:
+                return True, 0
+
+            def close(self) -> None:
+                self.closed = True
+
+        manager, _logs = self._manager([rule(app="Grp.exe", cpu_percent=5)])
+        group = SimpleNamespace(
+            gid=6,
+            root_name="Grp.exe",
+            root_exe=r"E:\G\Grp.exe",
+            root_pid=5555,
+            members={5555: SimpleNamespace(pid=5555)},
+            status="active",
+        )
+        with mock.patch("chanshiguan.resources.JobControl", _FakeJob):
+            manager.on_group(group)
+            job = manager._states[6].job
+            fresh = Config.default()
+            fresh.resource_control_enabled = False
+            fresh.resource_rules = [rule(app="Grp.exe", cpu_percent=5)]
+            fresh.normalize()
+            manager.refresh_rules(fresh)
+        self.assertTrue(job.closed)
+        self.assertIsNone(manager._states[6].job)
+        self.assertIsNone(manager._states[6].rule)
+
     def test_group_member_not_double_counted(self) -> None:
         """组内进程归组管，不会再单独建一条进程级管控。"""
         from types import SimpleNamespace
