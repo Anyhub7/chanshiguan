@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import os
+import sqlite3
 import threading
 import time
 import traceback
@@ -26,6 +27,7 @@ from .models import (
     Member,
     ProcessInfo,
 )
+from .resources import ResourceManager
 from .store import EventStore
 from .winutil import (
     SCRIPT_HOSTS,
@@ -104,6 +106,11 @@ class Engine:
         except (psutil.AccessDenied, psutil.NoSuchProcess):
             self.self_cmdline = ()
 
+        # 资源管控：关掉总开关就完全不构造，回到零额外开销
+        self.resources: ResourceManager | None = (
+            ResourceManager(cfg, self.log) if cfg.resource_control_enabled else None
+        )
+
     # ---------------------------------------------------------------- 生命周期
 
     def request_stop(self) -> None:
@@ -139,6 +146,11 @@ class Engine:
         finally:
             with self._lock:
                 active = [g for g in self.groups.values() if g.status != GROUP_CLOSED]
+            if self.resources is not None:
+                try:
+                    self.resources.shutdown()
+                except Exception:  # pragma: no cover - 退出清理不影响日志
+                    pass
             self.log(
                 "agent_stop",
                 detail=f"剩余活跃进程组 {len(active)} 个（退出时不清理，交由下次启动接管）",
@@ -162,6 +174,9 @@ class Engine:
             self._collect_members(snapshot, now, visible)
             self._capture_companion_services(snapshot, now, self._service_child_pids)
             self._run_due_cleanup(snapshot, now, visible)
+            if self.resources is not None:
+                # 采样与阈值判定统一走节流周期，绝不进 1.5s 主循环的热路径
+                self.resources.tick(self.groups, snapshot, now)
             self._prune_closed()
             self._prune_stale(snapshot)
 
@@ -582,6 +597,8 @@ class Engine:
             result="joined",
             detail=detail,
         )
+        if self.resources is not None:
+            self.resources.on_member(group, info.pid)
 
     def _create_group(self, info: ProcessInfo, now: float) -> None:
         gid = self._next_gid
@@ -648,6 +665,9 @@ class Engine:
                 result="disabled",
                 detail="同源判定对本组不生效：入口是解释器安装目录（未能确定脚本路径）",
             )
+
+        if self.resources is not None:
+            self.resources.on_group(group)
 
     @staticmethod
     def _is_bare_interpreter(info: ProcessInfo) -> bool:
@@ -1067,6 +1087,8 @@ class Engine:
             for pid in list(group.members):
                 self.pid_index.pop(pid, None)
         self._bump_epoch()
+        if self.resources is not None:
+            self.resources.on_group_closed(group.gid)
         self.log(
             "group_closed",
             gid=group.gid,
@@ -1188,6 +1210,11 @@ class Engine:
                             for m in sorted(group.members.values(), key=lambda m: m.pid)
                         ],
                         "cleanup_deadline": group.cleanup_deadline,
+                        "resource": (
+                            self.resources.measure(group.gid)
+                            if self.resources is not None
+                            else {}
+                        ),
                     }
                 )
             return result
@@ -1199,7 +1226,11 @@ class Engine:
     # ---------------------------------------------------------------- 日志
 
     def log(self, event: str, **kwargs: Any) -> None:
-        self.store.log(event, **kwargs)
+        try:
+            self.store.log(event, **kwargs)
+        except sqlite3.Error:
+            # 退出时主线程可能已关闭日志库：停止过程中的最后一条日志丢弃即可
+            return
         if self.on_event is not None:
             try:
                 self.on_event({"event": event, **kwargs})

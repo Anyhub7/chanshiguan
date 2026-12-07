@@ -124,6 +124,7 @@ powershell -ExecutionPolicy Bypass -File scripts\run_as_admin.ps1
 - **实时概览**：正在监护几个应用、共关联多少进程、今天清理了多少；
 - **工作日志**：'开始监护「X」 · PID 1234'、'「X」主进程已退出，即将清理残留'、'清理「X」· 已正常关闭'，**最新的一条始终在最上方**，按 重要/全部/清理/异常 过滤，可导出 CSV、可清空视图；
 - **进程视图**：当前在册的进程树（应用 → 成员进程 → PID → 归属依据）；
+- **资源管控**：给任意进程或整个应用组设 CPU / 内存上限、降低后台优先级、监测磁盘 / GPU / 连接数；表格列出全部非系统进程与已建组的应用（可搜索、可只看受控），实时显示占用与"约束"列，底部固定编辑区直接新建、编辑、删除、排序规则，改动立即生效（详见 §4.8）；
 - **功能配置**：展示当前生效配置；**应用子进程**区块可直接添加、停用、删除规则（应用名 + 子进程名 + 可选主目录）；**资源与日志**区块可直接改「空闲回收秒数」和「日志上限」，点保存立即生效；高级规则仍可“打开配置文件”编辑；
 - **关于**：版本、单进程说明、“关闭窗口不退出”的提示。
 
@@ -198,6 +199,32 @@ powershell -ExecutionPolicy Bypass -File scripts\run_as_admin.ps1
 
 成本控制：服务宿主进程（`services.exe` 的直接子进程）在常规归属判定里被整体跳过；只有当陪伴进程里**出现了新的服务 PID**时才枚举一次服务表（`EnumServicesStatusExW`，实测 1.3 ms / 114 条），然后每条新候选查一次详情（约 1 ms）。没有新服务时这一段完全不执行；`psutil.win_service_iter()` 那种逐条枚举（241 ms）在运行期一次都不用。
 
+### 4.8 资源管控（1.8.0）
+
+对"用户自己打开、但太能吃资源"的**任意进程或整个应用组**设上限。**先看清能力边界，再谈上限**——这不是妥协，而是 Windows 用户态的真实情况：
+
+- **设限粒度**：应用组一行（`▣ 名字 (n)`）；没有归入任何应用组的常驻进程（Everything、Snipaste、各类托盘小工具）逐个列出，直接对单个进程设限。
+- **列表可搜**：按进程名或 PID 过滤，可勾"只看受控"；点开任一行，底部编辑区自动填入它的名字。
+- **底部配置区固定占位**：窗口缩到最小 880×600 也完整可见，不需要先最大化（编辑区约 200px，剩下全部留给表格）。
+- **组内进程不重复计数**：已经在某个应用组里的进程由组统一管，不会再单独建一条进程级管控，避免同一个进程被两套上限夹住。
+
+| 维度 | 能力 | 手段 |
+| --- | --- | --- |
+| CPU | ✅ 硬限 | Job Object `JobObjectCpuRateControlInformation`（HARD_CAP），**整机百分比**，16 核填 5 ≈ 0.8 核 |
+| 内存 | ✅ 硬限 | Job Object `JOB_OBJECT_LIMIT_JOB_MEMORY`（整组提交上限），越界时程序自己的内存申请失败 |
+| 磁盘 | ⚠️ 只能软降 | 无按进程 I/O 配额；靠 EcoQoS + `BELOW_NORMAL` 降调度权重，并监测读写速率 |
+| GPU | ⚠️ 只能监测 | 用户态无时间片配额；PDH 读 `\GPU Engine(*)\Utilization Percentage`，超阈值只告警 |
+| 网络 | ⚠️ 只能监测 | 限速需 WFP 驱动，与"单进程、无驱动"冲突；只读连接数并告警 |
+
+几条关键实现取舍：
+
+- **CPU 语义跟任务管理器一致**：百分比是"整机"的。16 核机器设 5% 实测把单线程死循环压到单核 82%（整机 5.1%）；设 25%（4 核）对单线程没有影响。界面上会提示"16 核填 6 ≈ 一个核"。
+- **不需要事后重启应用**：`AssignProcessToJobObject` 对**已在运行**的进程有效，规则保存后 1.5 秒内补施加。
+- **`PROCESS_MODE_BACKGROUND_BEGIN` 不可用**：Win11 上返回 `ERROR_INVALID_PARAMETER(87)`，所以后台降级只用 EcoQoS + `BELOW_NORMAL`，可读回校验（`control=1 state=1`）。
+- **冻结是实验手段，默认关**：GPU/网络既然限不住，唯一通用办法是周期性挂起/恢复（`NtSuspendProcess`）。这会让界面卡顿、聊天或下载断线，因此只在用户显式选择"GPU 超限时冻结 / 连接超限时冻结"时启用，并共用一个节流线程。
+- **成本**：指标采样走 Win32（一次 `OpenProcess` 读 CPU/内存/磁盘），整机 234 个进程一轮 **2.6 ms**，按 3 秒周期折算占空比 0.09%；同一批用 psutil 逐个查要 1000 ms，所以不用。建 Job + 施限 + 关闭 0.025 ms；挂起/恢复一轮 0.016 ms；GPU 首次加载 2–3 秒（一次性，独立低频线程，10 秒一次），之后读快照 0.005 ms；连接枚举 0.8–6 ms，只在配了 net 规则时 30 秒采一次。**没有规则时只做周期采样，不建 Job、不加载 PDH。**
+- **不改归属、不误杀**：资源层只消费已有的进程组，任何情况下不建组、不合并组；超阈值只写日志，清理仍然只由"主进程已退出"触发。
+
 ## 五、配置
 
 配置文件默认 `data/config.json`，首次运行自动生成。界面“功能配置”页提供“打开配置文件”；**修改后点“重新加载”或重启生效。** 升级打包（`scripts/build_exe.ps1`）会先把 `data` 备份再还原，配置与历史日志不会因为换版本丢失。
@@ -227,6 +254,38 @@ powershell -ExecutionPolicy Bypass -File scripts\run_as_admin.ps1
 | `service_stop_grace_seconds` | `2.0` | 发送停止指令后等待服务真正停下的秒数 |
 | `service_force_stop` | `false` | 停止超时后是否降级强杀；默认否（强杀会触发服务自动重启） |
 | `service_exclusions` | `[]` | 伴生服务排除名单，填服务名或路径，支持通配符；被多个程序共用的服务建议加进来 |
+| `resource_control_enabled` | `true` | 资源管控总开关；关掉后不采样、不施限，回到零额外开销 |
+| `resource_sample_seconds` | `3.0` | CPU/内存/磁盘采样周期（0.5–60 秒） |
+| `resource_gpu_sample_seconds` | `10.0` | GPU 采样周期；PDH 首帧要约 2 秒，必须独立低频 |
+| `resource_net_sample_seconds` | `30.0` | 连接数采样周期；每进程一次约 0.8–6 ms，只在配了 `net_warn_conns` 时才跑 |
+| `resource_rules` | `[]` | 资源规则列表，见下 |
+
+### 资源规则（resource_rules）
+
+一条规则就是一句人话：**"哪个应用，最多能用多少"**。按顺序首条命中，命中后立即生效，不需要重启应用。
+
+| 字段 | 默认 | 说明 |
+| --- | --- | --- |
+| `app` | — | 主程序名，支持 `*` 通配（`hexin.exe`、`chrom*`）；解释型程序也可写脚本名 |
+| `cpu_percent` | `0` | 整机百分比上限，0 表示不限 |
+| `mem_mb` | `0` | 整组提交内存上限，0 表示不限；建议留 20% 余量 |
+| `background` | `true` | EcoQoS + 低优先级：少给它 CPU/磁盘/GPU 时间，不冻结、不卡界面 |
+| `gpu_warn_percent` | `0` | GPU 占用告警线，0 表示不监测（也就不会加载 PDH） |
+| `net_warn_conns` | `0` | 连接数告警线，0 表示不监测 |
+| `duty_when` | `off` | `off` / `gpu` / `net`：超阈值时按占空比冻结（实验性） |
+| `duty_run_ms` / `duty_period_ms` | `120` / `400` | 每 400ms 里允许跑 120ms，即约 30% 算力 |
+| `enabled` | `true` | 停用后立即释放该组限制 |
+| `note` | `""` | 备注 |
+
+```json
+{
+  "resource_rules": [
+    {"app": "hexin.exe", "cpu_percent": 6, "mem_mb": 1200, "background": true},
+    {"app": "chrome.exe", "cpu_percent": 20, "background": true, "gpu_warn_percent": 40}
+  ]
+}
+```
+
 
 ### 应用子进程（推荐）
 
@@ -352,6 +411,9 @@ powershell -ExecutionPolicy Bypass -File scripts\run_as_admin.ps1
 5. **多用户会话**：按当前会话可见的进程工作，不跨登录会话。
 6. **只监护有窗口的应用**：启动后完全隐藏、始终没有可见窗口的程序不会被建组；托盘程序重新显示窗口时会补建组。
 7. **主窗口属于子进程的框架**：部分 Chromium/Electron 应用主进程无窗口，组根会落在持有窗口的子进程上；同目录残留仍能清理，跨目录的守护进程用 `app_children` 一条规则就能绑定。
+8. **资源管控的硬边界**：CPU 与内存是硬限，磁盘/GPU/网络**在 Windows 用户态没有按进程配额**，只能降调度权重并监测；想真正"卡住"它们只能开冻结（挂起/恢复），代价是卡顿与断线，默认关闭。
+9. **内存上限的副作用**：达到整组上限后，程序自己的内存申请会失败（表现为报错或闪退），这是内核语义，不是铲屎官的 bug。规则请留 20% 余量，界面也有提示。
+10. **CPU 百分比是整机口径**：设 5% 意味着 16 核里约 0.8 个核，不是"单核的 5%"。小数值时界面会提示换算。
 
 ## 七、目录结构
 
@@ -366,6 +428,8 @@ chanshiguan/
 │  ├─ engine.py            # 监护引擎（扫描、归属、清理）
 │  ├─ ownership.py         # 归属判定纯函数（含伴生服务两道闸）
 │  ├─ services.py          # Windows 服务枚举/详情/正规停止（Win32）
+│  ├─ resources.py         # 资源管控内核（Job / EcoQoS / 采样 / 冻结 / PDH）
+│  ├─ resource_policy.py   # 资源规则匹配与换算（纯函数，可单测）
 │  ├─ models.py            # 数据模型
 │  ├─ paths.py             # 数据目录解析（exe 同级 data，含旧目录迁移）
 │  ├─ config.py            # 配置
@@ -397,6 +461,9 @@ chanshiguan/
 
 # 长跑资源探针（默认 12 分钟，可加 --trim 600 观察空闲回收）
 .\.venv\Scripts\python.exe scripts\mem_probe.py --minutes 12
+
+# 资源管控能力复核（CPU/内存硬限、EcoQoS 读回、GPU 首次加载成本）
+.\.venv\Scripts\python.exe scripts\probe_resource_cost.py
 
 # 一键执行以上两项
 & .\scripts\acceptance.ps1

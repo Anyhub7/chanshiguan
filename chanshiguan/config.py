@@ -90,6 +90,48 @@ def _as_bool(value: Any, default: bool) -> bool:
     return default
 
 
+def _clamp_float(value: Any, low: float, high: float, default: float) -> float:
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return default
+    return max(low, min(high, number))
+
+
+def _normalize_resource_rule(rule: "ResourceRule") -> None:
+    """规则口径收敛：CPU 百分比、内存 MB、冻结模式与时长。"""
+    try:
+        cpu = float(rule.cpu_percent)
+    except (TypeError, ValueError):
+        cpu = 0.0
+    rule.cpu_percent = 0.0 if cpu <= 0 else max(1.0, min(100.0, round(cpu, 1)))
+    try:
+        rule.mem_mb = max(0, int(rule.mem_mb))
+    except (TypeError, ValueError):
+        rule.mem_mb = 0
+    try:
+        rule.gpu_warn_percent = max(0.0, min(100.0, float(rule.gpu_warn_percent)))
+    except (TypeError, ValueError):
+        rule.gpu_warn_percent = 0.0
+    try:
+        rule.net_warn_conns = max(0, int(rule.net_warn_conns))
+    except (TypeError, ValueError):
+        rule.net_warn_conns = 0
+    mode = (rule.duty_when or "off").strip().lower()
+    rule.duty_when = mode if mode in ("off", "gpu", "net") else "off"
+    try:
+        period = int(rule.duty_period_ms)
+    except (TypeError, ValueError):
+        period = 400
+    period = max(100, min(5000, period))
+    rule.duty_period_ms = period
+    try:
+        run = int(rule.duty_run_ms)
+    except (TypeError, ValueError):
+        run = 120
+    rule.duty_run_ms = max(60, min(period - 20, run))
+
+
 def _directory_pattern(directory: str) -> str:
     """把"程序主目录"转成匹配模式，覆盖其下所有子目录。
 
@@ -197,6 +239,56 @@ class AppExclusion:
 
 
 @dataclass
+class ResourceRule:
+    """资源管控规则：给某个应用组设 CPU/内存上限，或只做监测。
+
+    能硬限的只有 CPU 与内存（Job Object）；磁盘/GPU/网络在 Windows 用户态
+    没有按进程配额，只能降调度权重并监测，超阈值时的"冻结"是实验性手段。
+    """
+
+    app: str = ""
+    # 整机百分比上限（与任务管理器同口径），0 表示不限
+    cpu_percent: float = 0.0
+    # 整组提交内存上限（MB），0 表示不限
+    mem_mb: int = 0
+    # EcoQoS + BELOW_NORMAL：降低 CPU/磁盘/GPU 调度权重，不冻结、不卡界面
+    background: bool = True
+    gpu_warn_percent: float = 0.0
+    net_warn_conns: int = 0
+    # off / gpu / net：超阈值时按占空比冻结（实验性，默认关）
+    duty_when: str = "off"
+    duty_run_ms: int = 120
+    duty_period_ms: int = 400
+    enabled: bool = True
+    note: str = ""
+
+    @staticmethod
+    def from_dict(data: dict) -> "ResourceRule":
+        def _num(key: str, cast: Any, default: Any) -> Any:
+            try:
+                return cast(data.get(key, default))
+            except (TypeError, ValueError):
+                return default
+
+        return ResourceRule(
+            app=str(data.get("app") or ""),
+            cpu_percent=_num("cpu_percent", float, 0.0),
+            mem_mb=_num("mem_mb", int, 0),
+            background=bool(data.get("background", True)),
+            gpu_warn_percent=_num("gpu_warn_percent", float, 0.0),
+            net_warn_conns=_num("net_warn_conns", int, 0),
+            duty_when=str(data.get("duty_when") or "off"),
+            duty_run_ms=_num("duty_run_ms", int, 120),
+            duty_period_ms=_num("duty_period_ms", int, 400),
+            enabled=bool(data.get("enabled", True)),
+            note=str(data.get("note") or ""),
+        )
+
+    def to_dict(self) -> dict:
+        return dataclasses.asdict(self)
+
+
+@dataclass
 class Config:
     # --- 安全与权限 ---
     require_admin: bool = True
@@ -249,6 +341,16 @@ class Config:
     # 服务排除名单：服务名或可执行文件路径，支持通配符。
     # 命中的服务无论模式如何都不会被纳管（例如被多个程序共用的服务）。
     service_exclusions: list[str] = field(default_factory=list)
+    # --- 资源管控 ---
+    # 总开关。关闭后既不采样也不施限，铲屎官回到零额外开销。
+    resource_control_enabled: bool = True
+    # 指标采样周期（秒）：CPU/内存/磁盘
+    resource_sample_seconds: float = 3.0
+    # GPU 采样周期（秒）：PDH 首次加载约 2.3 秒，必须独立低频，不能进主循环
+    resource_gpu_sample_seconds: float = 10.0
+    # 连接数采样周期（秒）：每进程一次约 6 毫秒，只在配有 net 规则时才跑
+    resource_net_sample_seconds: float = 30.0
+    resource_rules: list[ResourceRule] = field(default_factory=list)
     # --- 展示 ---
     show_console_log: bool = True
 
@@ -274,6 +376,10 @@ class Config:
                 cfg.app_exclusions = [
                     AppExclusion.from_dict(r) for r in raw if isinstance(r, dict)
                 ]
+            elif item.name == "resource_rules":
+                cfg.resource_rules = [
+                    ResourceRule.from_dict(r) for r in raw if isinstance(r, dict)
+                ]
             elif isinstance(current, bool):
                 setattr(cfg, item.name, _as_bool(raw, current))
             elif isinstance(current, int):
@@ -298,6 +404,7 @@ class Config:
         data["app_children"] = [r.to_dict() for r in self.app_children]
         data["manual_rules"] = [r.to_dict() for r in self.manual_rules]
         data["app_exclusions"] = [r.to_dict() for r in self.app_exclusions]
+        data["resource_rules"] = [r.to_dict() for r in self.resource_rules]
         return data
 
     def normalize(self) -> "Config":
@@ -308,6 +415,16 @@ class Config:
             self.service_bind_window_seconds = 1.0
         if self.service_stop_grace_seconds < 0.0:
             self.service_stop_grace_seconds = 0.0
+        # 资源管控：把采样周期与规则收敛到可用范围，写错字不静默失效
+        self.resource_sample_seconds = _clamp_float(self.resource_sample_seconds, 0.5, 60.0, 3.0)
+        self.resource_gpu_sample_seconds = _clamp_float(
+            self.resource_gpu_sample_seconds, 2.0, 300.0, 10.0
+        )
+        self.resource_net_sample_seconds = _clamp_float(
+            self.resource_net_sample_seconds, 5.0, 600.0, 30.0
+        )
+        for rule in self.resource_rules:
+            _normalize_resource_rule(rule)
         return self
 
     # ---------- 规则合并 ----------

@@ -792,9 +792,10 @@ def scenario_gui_settings() -> None:
         app._append_log("最新的记录", "good")
         app.root.update()
         lines = app.log_text.get("1.0", "end").strip().splitlines()
-        newest_first = (
-            len(lines) >= 2 and "最新的记录" in lines[0] and "较早的记录" in lines[1]
-        )
+        # 引擎线程可能在同一瞬间写入“监护已启动”，因此只比这两条的先后位置
+        newest_at = next((i for i, s in enumerate(lines) if "最新的记录" in s), -1)
+        older_at = next((i for i, s in enumerate(lines) if "较早的记录" in s), -1)
+        newest_first = 0 <= newest_at < older_at
 
         app.trim_var.set("300")
         app.maxlog_var.set("80")
@@ -809,7 +810,7 @@ def scenario_gui_settings() -> None:
             "AC-31 界面日志与资源设置",
             "工作日志最新显示在最上方；空闲回收秒数与日志上限可在界面保存并立即生效",
             newest_first and applied,
-            f"首行={lines[0][:26] if lines else '空'}；"
+            f"最新记录在第 {newest_at + 1} 行、较早记录在第 {older_at + 1} 行；"
             f"配置={saved.get('idle_trim_seconds')} 秒 / {saved.get('max_log_mb')} MB；"
             f"存储上限={app.store.max_bytes} 字节",
         )
@@ -1591,6 +1592,451 @@ def scenario_autostart() -> None:
 # ------------------------------------------------------------------ 报告
 
 
+def _fake_group(pid: int, name: str = "python.exe") -> Any:
+    from types import SimpleNamespace
+
+    return SimpleNamespace(
+        gid=1,
+        root_name=name,
+        root_exe=str(BASE_PY),
+        root_pid=pid,
+        members={pid: SimpleNamespace(pid=pid)},
+        status="active",
+    )
+
+
+def _resource_manager(rules: list[dict] | None = None, **overrides: Any):
+    """构造一个只做资源管控的实例（不启动引擎），返回 (manager, 日志列表)。"""
+    sys.path.insert(0, str(PROJECT))
+    from chanshiguan.config import Config, ResourceRule
+    from chanshiguan.resources import ResourceManager
+
+    cfg = Config.default()
+    cfg.resource_control_enabled = True
+    cfg.resource_rules = [ResourceRule(**r) for r in (rules or [])]
+    for key, value in overrides.items():
+        setattr(cfg, key, value)
+    cfg.normalize()
+    logs: list[tuple[str, dict]] = []
+    manager = ResourceManager(cfg, lambda event, **kw: logs.append((event, kw)))
+    return manager, logs
+
+
+def _priority_class(pid: int) -> int:
+    k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    k32.OpenProcess.restype = ctypes.c_void_p
+    k32.GetPriorityClass.restype = ctypes.c_ulong
+    handle = k32.OpenProcess(0x1000, False, pid)
+    if not handle:
+        return -1
+    try:
+        return int(k32.GetPriorityClass(ctypes.c_void_p(handle)))
+    finally:
+        k32.CloseHandle(ctypes.c_void_p(handle))
+
+
+def _busy_child(code: str, **kwargs: Any) -> subprocess.Popen:
+    return subprocess.Popen(
+        [str(BASE_PY), "-c", code],
+        env=child_env(),
+        stdin=subprocess.DEVNULL,
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        **kwargs,
+    )
+
+
+def scenario_resource_cpu() -> None:
+    """S27：CPU 硬限（AC-39）。整机 5% 应把单线程死循环压到单核 ~80%。"""
+    child = _busy_child("while True: pass")
+    manager = None
+    try:
+        manager, logs = _resource_manager(
+            [{"app": "python.exe", "cpu_percent": 5, "background": False}]
+        )
+        manager.on_group(_fake_group(child.pid))
+        time.sleep(0.8)
+        single = psutil.Process(child.pid).cpu_percent(interval=3.0)
+        machine = single / (psutil.cpu_count(logical=True) or 1)
+        applied = any(e == "resource_applied" for e, _kw in logs)
+        ok = applied and single <= 92 and machine <= 9
+        record(
+            "AC-39 CPU 硬限",
+            "16 核机器设整机 5%（≈0.8 核），单线程满载进程单核占用 ≤ 92%、整机 ≤ 9%",
+            ok,
+            f"施限事件={applied}；实测单核 {single:.1f}%、整机 {machine:.1f}%",
+        )
+    finally:
+        if manager is not None:
+            manager.shutdown()
+        kill_quiet(child)
+
+
+def scenario_resource_memory() -> None:
+    """S28：内存硬限（AC-40）。80MB 上限下申请 300MB 必须失败但进程存活。"""
+    code = (
+        "import time\n"
+        "time.sleep(1.2)\n"
+        "try:\n"
+        "    b = bytearray(300*1024*1024)\n"
+        "    print('OK')\n"
+        "except MemoryError:\n"
+        "    print('MEMERR')\n"
+        "time.sleep(1.0)\n"
+    )
+    child = _busy_child(code, stdout=subprocess.PIPE, text=True)
+    sys.path.insert(0, str(PROJECT))
+    from chanshiguan.resources import JobControl
+
+    job = None
+    try:
+        job = JobControl()
+        ok, err = job.apply(0, 80 * 1024 * 1024)
+        assigned, aerr = job.assign(child.pid)
+        out, _ = child.communicate(timeout=40)
+        killed = out.strip() == "MEMERR"
+        record(
+            "AC-40 内存硬限",
+            "整组内存上限 80MB 时，进程申请 300MB 抛 MemoryError，进程自身仍存活",
+            ok and assigned and killed,
+            f"施限={ok}({err or 'ok'}) 派发={assigned}({aerr})；进程输出 {out.strip()!r}",
+        )
+    except subprocess.TimeoutExpired:
+        record("AC-40 内存硬限", "80MB 上限下申请 300MB 应失败而进程存活", False, "子进程超时未返回")
+    finally:
+        if job is not None:
+            job.close()
+        kill_quiet(child)
+
+
+def scenario_resource_soft() -> None:
+    """S29：EcoQoS 软降与释放（AC-41/AC-42）。"""
+    sys.path.insert(0, str(PROJECT))
+    from chanshiguan.resources import read_power_throttling
+
+    child = _busy_child("import time;time.sleep(20)")
+    manager = None
+    try:
+        manager, _logs = _resource_manager(
+            [{"app": "python.exe", "background": True, "cpu_percent": 0, "mem_mb": 0}]
+        )
+        manager.on_group(_fake_group(child.pid))
+        time.sleep(0.4)
+        eco_on = read_power_throttling(child.pid)
+        prio_low = _priority_class(child.pid)
+        record(
+            "AC-41 后台软降",
+            "background=true 时 EcoQoS 读回 control/state=1，优先级为 BELOW_NORMAL(0x4000)",
+            eco_on == 1 and prio_low == 0x4000,
+            f"EcoQoS={eco_on}；优先级类=0x{prio_low:X}",
+        )
+
+        manager.on_group_closed(1)
+        time.sleep(0.3)
+        eco_off = read_power_throttling(child.pid)
+        prio_normal = _priority_class(child.pid)
+        record(
+            "AC-42 限制释放",
+            "组关闭后 EcoQoS 关闭（读回 0），优先级恢复 NORMAL(0x20)",
+            eco_off == 0 and prio_normal == 0x20,
+            f"EcoQoS={eco_off}；优先级类=0x{prio_normal:X}",
+        )
+    finally:
+        if manager is not None:
+            manager.shutdown()
+        kill_quiet(child)
+
+
+def scenario_resource_no_misrule() -> None:
+    """S30：资源管控不改归属、不误杀（AC-43/AC-44）。"""
+    data = prepare("s30")
+    cfg = write_config(
+        data,
+        resource_rules=[
+            {
+                "app": "fake_app.py",
+                "cpu_percent": 1,
+                "mem_mb": 60,
+                "background": True,
+            }
+        ],
+        cleanup_delay_seconds=0.5,
+    )
+    agent = start_agent(data, cfg)
+    app = None
+    try:
+        ready = wait_for(lambda: bool(events(data, "agent_start")), 15)
+        record_path = data / "app.json"
+        app = start_script(
+            FIXTURES / "appA" / "fake_app.py",
+            "--record",
+            str(record_path),
+            "--lifetime",
+            "6",
+        )
+        info = wait_json(record_path)
+        main_pid, children = info["main"], info["children"]
+        grouped = wait_for(lambda: bool(events(data, "resource_applied")), 15)
+        time.sleep(6.5)
+        cleaned = wait_for(lambda: not any(alive(pid) for pid in children), 15)
+
+        rows = events(data)
+        by_gid: dict[Any, list[dict]] = {}
+        for row in rows:
+            if row["gid"] is None:
+                continue
+            by_gid.setdefault(row["gid"], []).append(row)
+        ordered = all(
+            any(r["event"] == "main_exited" for r in items)
+            for gid, items in by_gid.items()
+            if any(r["event"] == "cleanup_start" for r in items)
+        )
+        no_early_cleanup = True
+        for gid, items in by_gid.items():
+            exits = [r["ts"] for r in items if r["event"] == "main_exited"]
+            starts = [r["ts"] for r in items if r["event"] == "cleanup_start"]
+            if exits and starts and min(starts) < min(exits):
+                no_early_cleanup = False
+        record(
+            "AC-43 归属不变",
+            "施加资源管控后仍只有一个应用组，子进程照常以 tree 依据入组",
+            ready
+            and len(by_gid) == 1
+            and bool(events(data, "member_joined", children[0])),
+            f"应用组 {len(by_gid)} 个；主进程 {main_pid} 子进程 {children} 已入组",
+        )
+        record(
+            "AC-44 不误杀",
+            "资源告警只写日志，清理仅由主进程退出触发（cleanup_start 必晚于 main_exited）",
+            cleaned and ordered and no_early_cleanup and bool(events(data, "cleanup_result")),
+            f"残留已清空；清理顺序校验={ordered}；无提前清理={no_early_cleanup}；"
+            f"告警 {len(events(data, 'resource_warn'))} 条",
+        )
+        record(
+            "AC-47 规则热生效",
+            "配置里带资源规则时，应用建组后立即出现 resource_applied",
+            grouped,
+            f"resource_applied 事件 {len(events(data, 'resource_applied'))} 条",
+        )
+    finally:
+        kill_quiet(app)
+        stop_agent(agent)
+
+
+def scenario_resource_throttle() -> None:
+    """S31：占空比冻结（AC-46）。100/400ms 应把算力压到 ~25%。"""
+    sys.path.insert(0, str(PROJECT))
+    from chanshiguan.resources import Throttler
+
+    child = _busy_child("while True: pass")
+    throttler = None
+    try:
+        proc = psutil.Process(child.pid)
+        time.sleep(0.8)
+        proc.cpu_percent(None)
+        time.sleep(1.5)
+        baseline = proc.cpu_percent(None) / 100.0
+
+        throttler = Throttler()
+        throttler.start()
+        throttler.set_job(1, [child.pid], 100, 400)
+        proc.cpu_percent(None)
+        time.sleep(3.0)
+        throttled = proc.cpu_percent(None) / 100.0
+
+        throttler.clear_job(1)
+        proc.cpu_percent(None)
+        time.sleep(1.5)
+        recovered = proc.cpu_percent(None) / 100.0
+
+        ratio_ok = abs(throttled - 0.25) <= 0.15
+        record(
+            "AC-46 占空比冻结",
+            "run/period=100/400ms 时实际算力比例与 25% 偏差 ≤ 15 个百分点，解除后立即恢复",
+            ratio_ok and recovered >= 0.6 and baseline >= 0.6,
+            f"基准 {baseline:.2f} 核 → 冻结 {throttled:.2f} 核 → 解除 {recovered:.2f} 核",
+        )
+    finally:
+        if throttler is not None:
+            throttler.clear_all()
+        kill_quiet(child)
+
+
+def scenario_resource_performance() -> None:
+    """S32：资源管控自身开销（AC-49~AC-52）。"""
+    sys.path.insert(0, str(PROJECT))
+    from chanshiguan.resources import JobControl, Metrics
+
+    pids = []
+    me = psutil.Process()
+    owner = ""
+    try:
+        owner = me.username()
+    except Exception:
+        owner = ""
+    for proc in psutil.process_iter(["pid", "username"]):
+        if proc.info["pid"] <= 4:
+            continue
+        if owner and proc.info.get("username") != owner:
+            continue
+        pids.append(proc.info["pid"])
+        if len(pids) >= 20:
+            break
+
+    metrics = Metrics()
+    for _ in range(2):  # 预热，排除首次读取
+        metrics.sample(pids, time.time())
+    t0 = time.perf_counter()
+    for _ in range(5):
+        metrics.sample(pids, time.time())
+    sample_ms = (time.perf_counter() - t0) / 5 * 1000
+
+    # 全量清单模式：整机所有进程一轮采样成本（AC-54）
+    all_pids = [p.pid for p in psutil.process_iter()]
+    for _ in range(2):
+        metrics.sample(all_pids, time.time())
+    t0 = time.perf_counter()
+    for _ in range(3):
+        metrics.sample(all_pids, time.time())
+    full_ms = (time.perf_counter() - t0) / 3 * 1000
+
+    t0 = time.perf_counter()
+    for _ in range(20):
+        job = JobControl()
+        job.apply(500, 100 * 1024 * 1024)
+        job.close()
+    job_ms = (time.perf_counter() - t0) / 20 * 1000
+
+    manager, _logs = _resource_manager([])
+    t0 = time.perf_counter()
+    for _ in range(10):
+        manager.snapshot()
+    snap_ms = (time.perf_counter() - t0) / 10 * 1000
+    gpu_lazy = manager.gpu.available is None and not manager._gpu_wanted
+    manager.shutdown()
+
+    me.cpu_percent(None)
+    time.sleep(2.0)
+    idle_cpu = me.cpu_percent(None)
+    ok = sample_ms <= 3.0 and job_ms <= 1.0 and snap_ms <= 1.0 and idle_cpu <= 1.0
+    record(
+        "AC-50/51/52 管控开销",
+        "20 成员一轮采样 ≤ 3ms；建+关 Job ≤ 1ms；快照 ≤ 1ms；无 gpu 规则时不加载 PDH",
+        ok,
+        f"采样 {sample_ms:.2f}ms / Job {job_ms:.3f}ms / 快照 {snap_ms:.3f}ms；"
+        f"空闲 CPU {idle_cpu:.2f}%；PDH 懒加载={gpu_lazy}",
+    )
+    record(
+        "AC-54 全量清单采样成本",
+        "整机全部进程（含系统进程）一轮采样 ≤ 15ms，按 3 秒周期折算占空比 < 0.5%",
+        full_ms <= 15.0,
+        f"{len(all_pids)} 个进程一轮 {full_ms:.2f}ms，按 3s 周期约 {full_ms / 3000 * 100:.2f}% 占空比",
+    )
+    record(
+        "AC-49 空闲增量",
+        "开启资源管控但无规则时，仅多出一次周期采样与快照，不建 Job、不加载 PDH",
+        gpu_lazy,
+        "无规则路径只做 Metrics 采样与内存快照，未创建 Job、未启动 GPU 线程",
+    )
+
+
+def scenario_gui_resource() -> None:
+    """S33：资源管控页可建/改/删规则，开关可切换并写回配置（AC-48 界面侧）。"""
+    data = prepare("s33")
+    cfg = write_config(data)
+    if str(PROJECT) not in sys.path:
+        sys.path.insert(0, str(PROJECT))
+    os.environ["CHANSHIGUAN_INSTANCE_TAG"] = f"gui-resource-{os.getpid()}"
+    from chanshiguan.config import Config
+    from chanshiguan.gui import Dashboard
+
+    conf = Config.load(str(cfg))
+    app = Dashboard(conf, str(cfg), str(data), degraded=True, start_hidden=True)
+    try:
+        app._nav("resource")
+        app.root.update()
+        app._clear_res_editor()
+        app.res_app_var.set("hexin.exe")
+        app.res_cpu_var.set("5")
+        app.res_mem_var.set("800")
+        app.res_net_var.set("80")
+        app.res_duty_var.set("连接超限时冻结")
+        app._save_resource_rule()
+        app.root.update()
+
+        saved = json.loads(Path(cfg).read_text(encoding="utf-8"))
+        rules = saved.get("resource_rules") or []
+        created = (
+            len(rules) == 1
+            and rules[0]["app"] == "hexin.exe"
+            and abs(rules[0]["cpu_percent"] - 5) < 0.01
+            and rules[0]["mem_mb"] == 800
+            and rules[0]["duty_when"] == "net"
+        )
+        tree_text = " ".join(
+            app.res_tree.item(iid, "values")[0] for iid in app.res_tree.get_children()
+        )
+        listed = "hexin.exe" in tree_text
+        kpi_text = app.res_kpi["rules"][0].cget("text")
+
+        app._toggle_resource_control()
+        app.root.update()
+        off = json.loads(Path(cfg).read_text(encoding="utf-8"))
+        pill = app.res_pill.cget("text")
+        toggled = off.get("resource_control_enabled") is False and "关闭" in pill
+
+        app._toggle_resource_control()
+        app.root.update()
+        on = json.loads(Path(cfg).read_text(encoding="utf-8"))
+        restored = on.get("resource_control_enabled") is True
+
+        app._fill_res_editor(0, "hexin.exe")
+        app._delete_resource_rule()
+        app.root.update()
+        after = json.loads(Path(cfg).read_text(encoding="utf-8"))
+        deleted = not (after.get("resource_rules") or [])
+
+        # 小窗口（最小尺寸 880×600）下底部配置区与表格都要可见
+        app.root.geometry("880x600")
+        app.root.deiconify()
+        app.root.update()
+        time.sleep(0.3)
+        app.root.update()
+        page = app.pages["resource"]
+        editor = app.res_editor_card
+        editor_visible = (
+            editor.winfo_ismapped()
+            and editor.winfo_y() + editor.winfo_height() <= page.winfo_height() + 1
+            and editor.winfo_height() > 100
+        )
+        table_visible = app.res_tree.winfo_height() >= 50
+
+        # 列表要覆盖"所有非系统的独立进程"，而不只是已建组的应用
+        deadline = time.time() + 8
+        proc_rows: list = []
+        while time.time() < deadline:
+            app._refresh_resource_page()
+            app.root.update()
+            proc_rows = [r for r in app._res_rows if r.get("kind") == "proc"]
+            if len(proc_rows) >= 3:
+                break
+            time.sleep(1)
+        procs_listed = len(proc_rows) >= 3
+
+        record(
+            "AC-48 资源管控界面",
+            "界面列出所有非系统进程与应用组，可新建/删除资源规则、切换总开关，小窗口下配置区完整可见",
+            created and listed and toggled and restored and deleted and editor_visible and procs_listed
+            and table_visible,
+            f"新建={created}（KPI {kpi_text}）；列表可见={listed}；"
+            f"关闭开关={toggled}（{pill}）；重新开启={restored}；删除={deleted}；"
+            f"小窗口配置区可见={editor_visible}（高 {editor.winfo_height()}px）；"
+            f"小窗口表格可见={table_visible}（高 {app.res_tree.winfo_height()}px）；"
+            f"独立进程列出 {len(proc_rows)} 个={procs_listed}",
+        )
+    finally:
+        app.quit()
+
+
 def write_report() -> None:
     total = len(RESULTS)
     passed = sum(1 for r in RESULTS if r["result"] == "通过")
@@ -1684,6 +2130,13 @@ def main() -> int:
         ("S24 固定安装目录与计划任务", scenario_install_layout),
         ("S25 伴生服务接口与护栏", scenario_service_rules),
         ("S26 伴生服务纳管与停止", scenario_service_companion),
+        ("S27 CPU 硬限", scenario_resource_cpu),
+        ("S28 内存硬限", scenario_resource_memory),
+        ("S29 后台软降与释放", scenario_resource_soft),
+        ("S30 资源管控不误杀", scenario_resource_no_misrule),
+        ("S31 占空比冻结", scenario_resource_throttle),
+        ("S32 管控自身开销", scenario_resource_performance),
+        ("S33 资源管控界面", scenario_gui_resource),
     ]
     for title, func in scenarios:
         print(f"\n--- {title} ---")

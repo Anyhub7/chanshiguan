@@ -130,6 +130,23 @@ class LogTranslator:
         if kind == "note":
             return f"提示：{detail}", "info"
 
+        if kind == "resource_applied":
+            return f"已对「{app or name}」施加资源限制：{detail or result}", "good"
+
+        if kind == "resource_denied":
+            return f"「{app or name}」限制未生效：{detail or result}", "warn"
+
+        if kind == "resource_released":
+            return f"「{app or name}」已结束，资源限制一并解除", "info"
+
+        if kind == "resource_warn":
+            return f"「{app or name}」{detail or '超过设定阈值'}", "warn"
+
+        if kind == "resource_throttle":
+            if result == "start":
+                return f"「{app or name}」{detail or '开始冻结'}", "warn"
+            return f"「{app or name}」{detail or '解除冻结'}", "info"
+
         if kind == "internal_error":
             first = detail.strip().splitlines()[-1] if detail.strip() else ""
             return f"内部异常：{first}", "error"

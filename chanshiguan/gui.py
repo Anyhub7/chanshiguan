@@ -20,10 +20,11 @@ from PIL import Image, ImageTk
 
 from . import __version__
 from .branding import png_bytes
-from .config import AppChildren, Config
+from .config import AppChildren, Config, ResourceRule
 from .engine import Engine
 from .humanize import LEVELS, LogTranslator
 from .paths import DEFAULT_DATA_DIR
+from .resource_policy import describe as describe_rule
 from .store import EventStore
 from .winutil import (
     acquire_single_instance,
@@ -55,6 +56,47 @@ LOG_LIMIT = 1200
 
 def font(size: int = 10, weight: str = "normal") -> tuple:
     return (FAMILY, size, weight)
+
+
+def fmt_cpu(value: Any) -> str:
+    try:
+        return f"{float(value):.1f}%"
+    except (TypeError, ValueError):
+        return "—"
+
+
+def fmt_mem(mb: Any) -> str:
+    try:
+        value = float(mb)
+    except (TypeError, ValueError):
+        return "—"
+    if value <= 0:
+        return "0M"
+    if value >= 1024:
+        return f"{value / 1024:.1f}G"
+    return f"{value:.0f}M"
+
+
+def fmt_disk(bps: Any) -> str:
+    try:
+        value = float(bps)
+    except (TypeError, ValueError):
+        return "—"
+    if value <= 0:
+        return "0"
+    if value >= 1024 * 1024:
+        return f"{value / 1024 / 1024:.1f}M/s"
+    if value >= 1024:
+        return f"{value / 1024:.0f}K/s"
+    return f"{value:.0f}B/s"
+
+
+def fmt_duration(seconds: Any) -> str:
+    try:
+        total = int(seconds)
+    except (TypeError, ValueError):
+        return "0 分 0 秒"
+    return f"{total // 60} 分 {total % 60} 秒"
 
 
 def _enable_dpi_awareness() -> None:
@@ -110,8 +152,8 @@ class Dashboard:
         self.root = tk.Tk()
         self.root.title("铲屎官 · 进程监护")
         self.root.configure(bg=BG)
-        self.root.geometry(self._center(1000, 660))
-        self.root.minsize(880, 560)
+        self.root.geometry(self._center(1040, 700))
+        self.root.minsize(880, 600)
         self._apply_icon()
         self._apply_ttk_style()
 
@@ -191,6 +233,28 @@ class Dashboard:
         )
         style.map("Groups.Treeview.Heading", background=[("active", CARD2)])
         style.configure(
+            "Res.Treeview",
+            background=CARD,
+            fieldbackground=CARD,
+            foreground=TEXT,
+            rowheight=26,
+            borderwidth=0,
+            font=font(9),
+        )
+        style.configure(
+            "Res.Treeview.Heading",
+            background=CARD2,
+            foreground=MUTED,
+            borderwidth=0,
+            relief="flat",
+            font=font(8),
+        )
+        style.map(
+            "Res.Treeview",
+            background=[("selected", "#243026")],
+            foreground=[("selected", TEXT)],
+        )
+        style.configure(
             "Vertical.TScrollbar",
             background=CARD2,
             troughcolor=BG,
@@ -223,13 +287,14 @@ class Dashboard:
         self.content.pack(side="left", fill="both", expand=True, padx=(16, 0))
 
         self.pages: dict[str, tk.Frame] = {}
-        for key in ("log", "groups", "config", "about"):
+        for key in ("log", "groups", "resource", "config", "about"):
             frame = tk.Frame(self.content, bg=BG)
             frame.place(relx=0, rely=0, relwidth=1, relheight=1)
             self.pages[key] = frame
 
         self._build_log_page(self.pages["log"])
         self._build_groups_page(self.pages["groups"])
+        self._build_resource_page(self.pages["resource"])
         self._build_config_page(self.pages["config"])
         self._build_about_page(self.pages["about"])
         self._nav("log")
@@ -318,6 +383,7 @@ class Dashboard:
         for key, label in (
             ("log", "工作日志"),
             ("groups", "进程视图"),
+            ("resource", "资源管控"),
             ("config", "功能配置"),
             ("about", "关于"),
         ):
@@ -598,6 +664,616 @@ class Dashboard:
         self.stat_apps.configure(text=f"{self.engine.active_group_count()} 个应用")
         self.stat_members.configure(text=f"{members} 个")
 
+    # ---------------------------------------------------------------- 资源页
+
+    def _build_resource_page(self, page: tk.Frame) -> None:
+        bar = tk.Frame(page, bg=BG)
+        bar.pack(fill="x", pady=(0, 8))
+
+        tk.Label(bar, text="资源管控", bg=BG, fg=TEXT, font=font(12, "bold")).pack(side="left")
+        tk.Label(
+            bar,
+            text="给任意进程或应用组设上限：CPU 和内存是硬限，磁盘/GPU/网络只能降优先级并监测",
+            bg=BG,
+            fg=MUTED,
+            font=font(9),
+        ).pack(side="left", padx=(10, 0))
+
+        self.res_sample_pill = tk.Label(
+            bar,
+            text=f"采样 {self.cfg.resource_sample_seconds:g}s",
+            bg=CARD2,
+            fg=MUTED,
+            font=font(8),
+            padx=10,
+            pady=4,
+            cursor="hand2",
+        )
+        self.res_sample_pill.pack(side="right", padx=(8, 0))
+        self.res_sample_pill.bind("<Button-1>", lambda _e: self._nav("config"))
+
+        self.res_pill = tk.Label(
+            bar,
+            text="● 已开启",
+            bg=ACCENT_DIM,
+            fg=ACCENT,
+            font=font(9),
+            padx=12,
+            pady=4,
+            cursor="hand2",
+        )
+        self.res_pill.pack(side="right")
+        self.res_pill.bind("<Button-1>", lambda _e: self._toggle_resource_control())
+
+        kpi = tk.Frame(page, bg=BG)
+        kpi.pack(fill="x", pady=(0, 8))
+        self.res_kpi: dict[str, tuple[tk.Label, tk.Label]] = {}
+        for index, (key, title, sub) in enumerate(
+            (
+                ("controlled", "受控应用", "暂无应用受控"),
+                ("rules", "启用规则", "点右侧新建"),
+                ("warnings", "当前告警", "均在阈值内"),
+                ("throttled", "累计冻结", "未开启冻结"),
+            )
+        ):
+            card = self._card(kpi)
+            card.grid(row=0, column=index, sticky="nsew", padx=(0, 8) if index < 3 else 0)
+            kpi.columnconfigure(index, weight=1, uniform="kpi")
+            line = tk.Frame(card, bg=CARD)
+            line.pack(fill="x", padx=10, pady=6)
+            tk.Label(line, text=title, bg=CARD, fg=MUTED, font=font(8)).pack(side="left")
+            value = tk.Label(line, text="0", bg=CARD, fg=TEXT, font=font(12, "bold"))
+            value.pack(side="left", padx=(6, 6))
+            note = tk.Label(line, text=sub, bg=CARD, fg=MUTED, font=font(8))
+            note.pack(side="left")
+            self.res_kpi[key] = (value, note)
+
+        # 底部编辑区先占位，保证窗口缩小或未最大化时也始终可见（表格让出高度）
+        tail = tk.Frame(page, bg=BG)
+        tail.pack(side="bottom", fill="x")
+
+        toolbar = tk.Frame(page, bg=BG)
+        toolbar.pack(fill="x", pady=(0, 6))
+        tk.Label(toolbar, text="搜索", bg=BG, fg=MUTED, font=font(9)).pack(side="left")
+        self.res_filter_var = tk.StringVar()
+        search = tk.Entry(
+            toolbar,
+            textvariable=self.res_filter_var,
+            bg=CARD,
+            fg=TEXT,
+            insertbackground=TEXT,
+            relief="flat",
+            bd=0,
+            width=18,
+            font=font(9),
+        )
+        search.pack(side="left", ipady=4, padx=(6, 10))
+        self.res_filter_var.trace_add("write", lambda *_a: self._refresh_resource_page())
+        self.res_only_controlled = tk.BooleanVar(value=False)
+        tk.Checkbutton(
+            toolbar,
+            text="只看受控",
+            variable=self.res_only_controlled,
+            command=self._refresh_resource_page,
+            bg=BG,
+            fg=TEXT,
+            selectcolor=BG,
+            activebackground=BG,
+            activeforeground=TEXT,
+            font=font(9),
+            bd=0,
+            highlightthickness=0,
+        ).pack(side="left")
+        self.res_count_label = tk.Label(toolbar, text="", bg=BG, fg=MUTED, font=font(8))
+        self.res_count_label.pack(side="right")
+
+        table_card = self._card(page)
+        table_card.pack(fill="both", expand=True)
+
+        columns = ("target", "pid", "cpu", "mem", "disk", "gpu", "constraint")
+        self.res_tree = ttk.Treeview(
+            table_card,
+            columns=columns,
+            show="headings",
+            style="Res.Treeview",
+            selectmode="browse",
+        )
+        headings = {
+            "target": "进程 / 应用组",
+            "pid": "PID",
+            "cpu": "CPU",
+            "mem": "内存",
+            "disk": "磁盘",
+            "gpu": "GPU",
+            "constraint": "约束",
+        }
+        widths = {"target": 176, "pid": 58, "cpu": 56, "mem": 74, "disk": 74, "gpu": 48, "constraint": 200}
+        anchors = {"target": "w", "pid": "e", "cpu": "e", "mem": "e", "disk": "e", "gpu": "e", "constraint": "w"}
+        for key in columns:
+            self.res_tree.heading(key, text=headings[key], anchor=anchors[key])
+            self.res_tree.column(
+                key, width=widths[key], anchor=anchors[key], stretch=key == "constraint"
+            )
+        self.res_tree.tag_configure("warn", foreground=WARN)
+        self.res_tree.tag_configure("throttle", foreground="#60a5fa")
+        self.res_tree.tag_configure("idle", foreground=MUTED)
+        self.res_tree.tag_configure("plain", foreground="#c9d1d9")
+        self.res_tree.bind("<<TreeviewSelect>>", self._on_res_select)
+
+        scroll = ttk.Scrollbar(
+            table_card, orient="vertical", command=self.res_tree.yview, style="Vertical.TScrollbar"
+        )
+        self.res_tree.configure(yscrollcommand=scroll.set)
+        scroll.pack(side="right", fill="y", pady=6)
+        self.res_tree.pack(side="left", fill="both", expand=True, padx=(6, 0), pady=6)
+
+        editor = self._card(tail)
+        editor.pack(fill="x", pady=(8, 0))
+        self.res_editor_card = editor
+
+        self.res_app_var = tk.StringVar()
+        self.res_cpu_var = tk.StringVar(value="0")
+        self.res_mem_var = tk.StringVar(value="0")
+        self.res_gpu_var = tk.StringVar(value="0")
+        self.res_net_var = tk.StringVar(value="0")
+        self.res_duty_var = tk.StringVar(value="不冻结")
+        self.res_bg_var = tk.BooleanVar(value=True)
+        self.res_enabled_var = tk.BooleanVar(value=True)
+
+        head = tk.Frame(editor, bg=CARD)
+        head.pack(fill="x", padx=14, pady=(10, 6))
+        self.res_editor_title = tk.Label(
+            head, text="规则：新建", bg=CARD, fg=TEXT, font=font(10, "bold")
+        )
+        self.res_editor_title.pack(side="left")
+        tk.Label(head, text="目标", bg=CARD, fg=MUTED, font=font(9)).pack(
+            side="left", padx=(14, 6)
+        )
+        tk.Entry(
+            head,
+            textvariable=self.res_app_var,
+            bg=BG,
+            fg=TEXT,
+            insertbackground=TEXT,
+            relief="flat",
+            bd=0,
+            width=22,
+            font=font(9),
+        ).pack(side="left", ipady=4)
+        tk.Label(
+            head, text="点上方行自动填入；支持 * 通配", bg=CARD, fg=MUTED, font=font(8)
+        ).pack(side="left", padx=(8, 0))
+        # 按钮收在标题行，省出高度给表格
+        self._button(head, "↓", lambda: self._move_resource_rule(1)).pack(side="right")
+        self._button(head, "↑", lambda: self._move_resource_rule(-1)).pack(
+            side="right", padx=(0, 6)
+        )
+        self._button(head, "删除", self._delete_resource_rule).pack(
+            side="right", padx=(0, 6)
+        )
+        self._button(head, "保存", self._save_resource_rule, accent=True).pack(
+            side="right", padx=(0, 6)
+        )
+        self._button(head, "新建", self._clear_res_editor).pack(side="right", padx=(0, 6))
+
+        form = tk.Frame(editor, bg=CARD)
+        form.pack(fill="x", padx=14)
+        form.columnconfigure(0, weight=1)
+        form.columnconfigure(1, weight=1)
+
+        left = tk.Frame(form, bg=CARD)
+        left.grid(row=0, column=0, sticky="new", padx=(0, 26))
+        right = tk.Frame(form, bg=CARD)
+        right.grid(row=0, column=1, sticky="new")
+
+        self._res_group_title(left, "硬限", "CPU 与内存是内核硬限，超了就真跑不上去")
+        self._res_entry(left, "CPU 上限 %", self.res_cpu_var, "占整机比例；16 核填 6 ≈ 一个核")
+        self._res_entry(left, "内存上限 MB", self.res_mem_var, "整组合计；建议留 20% 余量，0 为不限")
+
+        self._res_group_title(right, "软约束与告警", "磁盘/GPU/网络没有硬配额，只能降权和盯阈值")
+        self._res_entry(right, "GPU 告警 %", self.res_gpu_var, "只告警不限制；0 为不监测")
+        self._res_entry(right, "连接告警", self.res_net_var, "连接数阈值；0 为不监测")
+
+        # 与上方表单拉一条分隔线，动作区独立成行
+        tk.Frame(editor, bg=BORDER, height=1).pack(fill="x", padx=14, pady=(10, 0))
+        foot = tk.Frame(editor, bg=CARD)
+        foot.pack(fill="x", padx=14, pady=(8, 10))
+        tk.Label(foot, text="超限动作", bg=CARD, fg=MUTED, font=font(9)).pack(side="left")
+        duty = ttk.Combobox(
+            foot,
+            textvariable=self.res_duty_var,
+            values=("不冻结", "GPU 超限时冻结", "连接超限时冻结"),
+            state="readonly",
+            width=14,
+            font=font(9),
+        )
+        duty.pack(side="left", padx=(8, 10))
+        tk.Label(
+            foot, text="冻结＝挂起/恢复，会卡顿断线（实验性，默认关）", bg=CARD, fg=MUTED, font=font(8)
+        ).pack(side="left")
+        for var, label in ((self.res_bg_var, "降低后台优先级"), (self.res_enabled_var, "启用这条规则")):
+            tk.Checkbutton(
+                foot,
+                text=label,
+                variable=var,
+                bg=CARD,
+                fg=TEXT,
+                selectcolor=BG,
+                activebackground=CARD,
+                activeforeground=TEXT,
+                font=font(9),
+                bd=0,
+                highlightthickness=0,
+            ).pack(side="right", padx=(14, 0))
+
+        self.res_error = tk.Label(editor, text="", bg=CARD, fg=ERROR, font=font(8), anchor="w")
+
+        legend = tk.Frame(tail, bg=BG)
+        legend.pack(fill="x", pady=(6, 0))
+        for color, text in (
+            (ACCENT, "CPU/内存＝硬限"),
+            (WARN, "磁盘/GPU/网络＝软降+监测"),
+            ("#60a5fa", "冻结＝实验性，默认关"),
+        ):
+            tk.Label(legend, text="●", bg=BG, fg=color, font=font(8)).pack(side="left")
+            tk.Label(legend, text=text, bg=BG, fg=MUTED, font=font(8)).pack(
+                side="left", padx=(2, 14)
+            )
+
+        self._res_rows: list[dict[str, Any]] = []
+        self._res_edit_index: int = -1
+        self._res_selected_app: str = ""
+        self._refresh_resource_page()
+
+    def _res_error(self, text: str) -> None:
+        """错误提示平时不占位置，只有出错时才出现，免得挤掉表格高度。"""
+        self.res_error.configure(text=text)
+        if text:
+            if not self.res_error.winfo_ismapped():
+                self.res_error.pack(fill="x", padx=14, pady=(4, 8))
+        else:
+            self.res_error.pack_forget()
+
+    def _res_group_title(self, parent: tk.Widget, title: str, hint: str) -> None:
+        box = tk.Frame(parent, bg=CARD)
+        box.pack(fill="x", pady=(2, 4))
+        tk.Label(box, text=title, bg=CARD, fg=TEXT, font=font(9, "bold")).pack(side="left")
+        tk.Label(box, text=hint, bg=CARD, fg=MUTED, font=font(8)).pack(
+            side="left", padx=(8, 0)
+        )
+
+    def _res_entry(
+        self, parent: tk.Widget, label: str, var: tk.StringVar, hint: str
+    ) -> None:
+        row = tk.Frame(parent, bg=CARD)
+        row.pack(fill="x", pady=3)
+        tk.Label(row, text=label, bg=CARD, fg=MUTED, font=font(9), width=11, anchor="w").pack(side="left")
+        tk.Entry(
+            row,
+            textvariable=var,
+            bg=BG,
+            fg=TEXT,
+            insertbackground=TEXT,
+            relief="flat",
+            bd=0,
+            width=14,
+            font=font(9),
+        ).pack(side="left", ipady=4, padx=(0, 8))
+        tk.Label(row, text=hint, bg=CARD, fg=MUTED, font=font(8)).pack(side="left")
+
+    def _refresh_resource_page(self) -> None:
+        if not hasattr(self, "res_tree"):
+            return
+        enabled = bool(self.cfg.resource_control_enabled)
+        self.res_pill.configure(
+            text="● 已开启" if enabled else "● 已关闭",
+            bg=ACCENT_DIM if enabled else "#2b2213",
+            fg=ACCENT if enabled else WARN,
+        )
+        self.res_sample_pill.configure(text=f"采样 {self.cfg.resource_sample_seconds:g}s")
+
+        state: dict[str, Any] = {}
+        manager = getattr(self.engine, "resources", None) if self.engine else None
+        if manager is not None:
+            try:
+                state = manager.snapshot()
+            except Exception:
+                state = {}
+
+        rows: list[dict[str, Any]] = list(state.get("rows") or [])
+        seen_rules = {row.get("rule_app") for row in rows if row.get("rule_app")}
+        for index, rule in enumerate(self.cfg.resource_rules):
+            if rule.app in seen_rules:
+                continue
+            rows.append(
+                {
+                    "gid": None,
+                    "kind": "rule",
+                    "app": rule.app,
+                    "rule_app": rule.app,
+                    "constraint": describe_rule(rule),
+                    "warn": [],
+                    "throttling": False,
+                    "idle": True,
+                    "rule_index": index,
+                }
+            )
+
+        # 排序：应用组在前（按占用内存降序），未归组进程在后（按 CPU 降序），未命中的规则垫底
+        def sort_key(row: dict[str, Any]) -> tuple:
+            if row.get("idle"):
+                return (3, 0.0)
+            if row.get("kind") == "group":
+                return (0, -(row.get("mem_mb") or 0.0))
+            return (1, -(row.get("cpu") or 0.0))
+
+        rows.sort(key=sort_key)
+
+        keyword = self.res_filter_var.get().strip().lower() if hasattr(self, "res_filter_var") else ""
+        only_controlled = bool(getattr(self, "res_only_controlled", None) and self.res_only_controlled.get())
+        shown: list[dict[str, Any]] = []
+        for row in rows:
+            text = f"{row.get('app') or ''} {row.get('pid') or ''}".lower()
+            if keyword and keyword not in text:
+                continue
+            if only_controlled and not (row.get("rule_app") or row.get("idle")):
+                continue
+            shown.append(row)
+
+        selected = getattr(self, "_res_selected_app", "")
+        keys = [f"{row.get('kind')}:{row.get('gid')}:{row.get('app')}" for row in shown]
+        old_keys = getattr(self, "_res_keys", None)
+        rebuild = old_keys != keys
+        if rebuild:
+            self.res_tree.delete(*self.res_tree.get_children())
+            self._res_row_by_iid = {}
+        else:
+            self._res_row_by_iid = getattr(self, "_res_row_by_iid", {})
+        for position, row in enumerate(shown):
+            warn = bool(row.get("warn")) and not row.get("idle")
+            if row.get("throttling"):
+                tags: tuple = ("throttle",)
+            elif warn:
+                tags = ("warn",)
+            elif row.get("idle"):
+                tags = ("idle",)
+            elif not row.get("rule_app"):
+                tags = ("plain",)
+            else:
+                tags = ()
+            kind = row.get("kind")
+            if kind == "group":
+                label = f"▣ {row.get('app') or ''}  ({row.get('members') or 0})"
+            elif kind == "rule":
+                label = f"· {row.get('app') or ''}（未在运行）"
+            else:
+                label = f"   {row.get('app') or ''}"
+            values = (
+                label,
+                row.get("pid") if row.get("pid") else "",
+                fmt_cpu(row.get("cpu")) if not row.get("idle") else "—",
+                fmt_mem(row.get("mem_mb")) if not row.get("idle") else "—",
+                fmt_disk(row.get("disk_bps")) if not row.get("idle") else "—",
+                fmt_cpu(row.get("gpu")) if not row.get("idle") and state.get("gpu_wanted") else "—",
+                row.get("constraint") or "仅监测",
+            )
+            if rebuild:
+                iid = self.res_tree.insert("", "end", tags=tags, values=values)
+                self._res_row_by_iid[iid] = row
+            else:
+                iid = self.res_tree.get_children()[position]
+                self.res_tree.item(iid, values=values, tags=tags)
+                self._res_row_by_iid[iid] = row
+        self._res_keys = keys
+        self._res_rows = shown
+        self.res_count_label.configure(
+            text=f"显示 {len(shown)} / 共 {len(rows)} 项（组 {sum(1 for r in rows if r.get('kind') == 'group' and not r.get('idle'))}"
+            f"、进程 {sum(1 for r in rows if r.get('kind') == 'proc')}）"
+        )
+        if selected:
+            for iid in self.res_tree.get_children():
+                row = self._res_row_by_iid.get(iid) or {}
+                if str(row.get("app") or "") == selected:
+                    self.res_tree.selection_set(iid)
+                    self.res_tree.see(iid)
+                    break
+
+        # KPI
+        controlled = int(state.get("controlled") or 0)
+        rules_total = len(self.cfg.resource_rules)
+        rules_on = sum(1 for r in self.cfg.resource_rules if r.enabled)
+        warnings = int(state.get("warnings") or 0)
+        throttled = float(state.get("throttled") or 0.0)
+        self.res_kpi["controlled"][0].configure(
+            text=str(controlled), fg=TEXT if controlled else MUTED
+        )
+        self.res_kpi["controlled"][1].configure(
+            text="正在按规则约束" if controlled else "暂无应用受控"
+        )
+        self.res_kpi["rules"][0].configure(text=f"{rules_on} / {rules_total}")
+        self.res_kpi["rules"][1].configure(
+            text="首条命中生效" if rules_total else "点下方新建规则"
+        )
+        self.res_kpi["warnings"][0].configure(
+            text=str(warnings), fg=WARN if warnings else TEXT
+        )
+        self.res_kpi["warnings"][1].configure(
+            text="有应用超过阈值" if warnings else "均在阈值内"
+        )
+        self.res_kpi["throttled"][0].configure(
+            text=fmt_duration(throttled), fg="#60a5fa" if throttled else TEXT
+        )
+        self.res_kpi["throttled"][1].configure(
+            text="冻结累计时长" if throttled else "未开启冻结"
+        )
+
+    def _on_res_select(self, _event: Any = None) -> None:
+        selection = self.res_tree.selection()
+        if not selection:
+            return
+        row = (getattr(self, "_res_row_by_iid", {}) or {}).get(selection[0]) or {}
+        app = str(row.get("app") or "")
+        if not app:
+            values = self.res_tree.item(selection[0], "values")
+            app = str(values[0]).lstrip("· ▣").strip() if values else ""
+        if not app:
+            return
+        self._res_selected_app = app
+        rule_index = -1
+        for index, rule in enumerate(self.cfg.resource_rules):
+            if rule.app == app:
+                rule_index = index
+                break
+        self._fill_res_editor(rule_index, app)
+
+    def _fill_res_editor(self, index: int, app: str) -> None:
+        self._res_edit_index = index
+        self._res_error("")
+        self.res_editor_title.configure(
+            text=f"规则：{app or '新建'}" + ("" if index >= 0 else "（尚未保存）")
+        )
+        self.res_app_var.set(app)
+        if 0 <= index < len(self.cfg.resource_rules):
+            rule = self.cfg.resource_rules[index]
+            self.res_cpu_var.set(f"{rule.cpu_percent:g}")
+            self.res_mem_var.set(str(rule.mem_mb))
+            self.res_gpu_var.set(f"{rule.gpu_warn_percent:g}")
+            self.res_net_var.set(str(rule.net_warn_conns))
+            self.res_bg_var.set(rule.background)
+            self.res_enabled_var.set(rule.enabled)
+            self.res_duty_var.set(
+                {"gpu": "GPU 超限时冻结", "net": "连接超限时冻结"}.get(rule.duty_when, "不冻结")
+            )
+        else:
+            self.res_cpu_var.set("0")
+            self.res_mem_var.set("0")
+            self.res_gpu_var.set("0")
+            self.res_net_var.set("0")
+            self.res_bg_var.set(True)
+            self.res_enabled_var.set(True)
+            self.res_duty_var.set("不冻结")
+
+    def _clear_res_editor(self) -> None:
+        self._res_selected_app = ""
+        self.res_tree.selection_remove(*self.res_tree.selection())
+        self._fill_res_editor(-1, "")
+
+    def _save_resource_rule(self) -> None:
+        app = self.res_app_var.get().strip()
+        if not app:
+            self._res_error("应用名不能为空，例如 chrome.exe 或 hexin*")
+            return
+        try:
+            cpu = float(self.res_cpu_var.get().strip() or "0")
+            mem = int(float(self.res_mem_var.get().strip() or "0"))
+            gpu = float(self.res_gpu_var.get().strip() or "0")
+            net = int(float(self.res_net_var.get().strip() or "0"))
+        except ValueError:
+            self._res_error("CPU/GPU 填数字（百分比），内存/连接数填整数")
+            return
+        if cpu < 0 or cpu > 100 or gpu < 0 or gpu > 100 or mem < 0 or net < 0:
+            self._res_error("上限要落在合理范围：CPU/GPU 0–100，内存与连接数不小于 0")
+            return
+        duty = {"GPU 超限时冻结": "gpu", "连接超限时冻结": "net"}.get(self.res_duty_var.get(), "off")
+        try:
+            fresh = Config.load(self.config_path)
+        except Exception as exc:
+            self._res_error(f"配置读取失败：{exc}")
+            return
+        rule = ResourceRule(
+            app=app,
+            cpu_percent=cpu,
+            mem_mb=mem,
+            background=bool(self.res_bg_var.get()),
+            gpu_warn_percent=gpu,
+            net_warn_conns=net,
+            duty_when=duty,
+            enabled=bool(self.res_enabled_var.get()),
+        )
+        index = self._res_edit_index
+        if 0 <= index < len(fresh.resource_rules):
+            fresh.resource_rules[index] = rule
+        else:
+            fresh.resource_rules.append(rule)
+        if not self._commit_config(fresh, f"资源规则已保存：{app} → {describe_rule(rule)}"):
+            return
+        self._res_selected_app = app
+        self._refresh_resource_page()
+
+    def _delete_resource_rule(self) -> None:
+        index = self._res_edit_index
+        app = self.res_app_var.get().strip()
+        try:
+            fresh = Config.load(self.config_path)
+        except Exception as exc:
+            self._res_error(f"配置读取失败：{exc}")
+            return
+        if not (0 <= index < len(fresh.resource_rules)):
+            index = next(
+                (i for i, r in enumerate(fresh.resource_rules) if r.app == app), -1
+            )
+        if index < 0:
+            self._res_error("这条规则还没保存，无需删除")
+            return
+        removed = fresh.resource_rules.pop(index)
+        if not self._commit_config(fresh, f"资源规则已删除：{removed.app}"):
+            return
+        self._clear_res_editor()
+        self._refresh_resource_page()
+
+    def _move_resource_rule(self, delta: int) -> None:
+        index = self._res_edit_index
+        if not (0 <= index < len(self.cfg.resource_rules)):
+            self._res_error("先选中一条已保存的规则再调整顺序")
+            return
+        try:
+            fresh = Config.load(self.config_path)
+        except Exception as exc:
+            self._res_error(f"配置读取失败：{exc}")
+            return
+        target = index + delta
+        if not (0 <= target < len(fresh.resource_rules)):
+            return
+        rules = fresh.resource_rules
+        rules[index], rules[target] = rules[target], rules[index]
+        app = rules[target].app
+        if not self._commit_config(fresh, f"资源规则顺序已调整：{app} 移到第 {target + 1} 条"):
+            return
+        self._res_edit_index = target
+        self._res_selected_app = app
+        self._refresh_resource_page()
+
+    def _toggle_resource_control(self) -> None:
+        try:
+            fresh = Config.load(self.config_path)
+        except Exception as exc:
+            self._res_error(f"配置读取失败：{exc}")
+            return
+        fresh.resource_control_enabled = not fresh.resource_control_enabled
+        state = "开启" if fresh.resource_control_enabled else "关闭"
+        detail = (
+            "关闭后不采样、不限制，铲屎官回到零额外开销"
+            if not fresh.resource_control_enabled
+            else "已恢复采样与限制"
+        )
+        if not self._commit_config(fresh, f"资源管控已{state}：{detail}"):
+            return
+        self._refresh_resource_page()
+
+    def _commit_config(self, fresh: Config, message: str) -> bool:
+        try:
+            fresh.normalize()
+            fresh.save(self.config_path)
+        except Exception as exc:
+            self._res_error(f"配置保存失败：{exc}")
+            return False
+        self.cfg = fresh
+        self._stop_engine()
+        self._start_engine()
+        self._render_config()
+        self._append_log(message, "info")
+        return True
+
     # ---------------------------------------------------------------- 配置页
 
     def _build_config_page(self, page: tk.Frame) -> None:
@@ -645,6 +1321,8 @@ class Dashboard:
             ("优雅关闭等待", f"{self.cfg.graceful_timeout_ms} 毫秒"),
             ("扫描间隔", f"{self.cfg.scan_interval_ms} 毫秒"),
             ("要求管理员权限", "是" if self.cfg.require_admin else "否"),
+            ("资源管控", ("开启" if self.cfg.resource_control_enabled else "关闭")
+             + f"，采样 {self.cfg.resource_sample_seconds:g} 秒，规则 {len(self.cfg.resource_rules)} 条"),
             ("日志保留", f"{self.cfg.log_retention_days} 天"),
             ("全局排除", "、".join(self.cfg.global_exclusions) or "无"),
         ]
@@ -780,6 +1458,19 @@ class Dashboard:
         )
 
         self._hint("修改配置文件后点「重新加载」生效；监护中的组会用新配置重新扫描。")
+
+        self._section("资源管控")
+        self._hint(
+            "给应用组设 CPU/内存上限、降低后台优先级、监测磁盘/GPU/连接数，都在「资源管控」页；"
+            f"当前采样周期 {self.cfg.resource_sample_seconds:g} 秒、规则 {len(self.cfg.resource_rules)} 条。"
+        )
+        self._hint(
+            "CPU 与内存是内核硬限（Job Object），对已在运行的程序也生效；"
+            "磁盘/GPU/网络在用户态没有按进程配额，只能降调度权重并监测。"
+        )
+        row = tk.Frame(self.config_inner, bg=CARD)
+        row.pack(fill="x", pady=(6, 2))
+        self._button(row, "打开资源管控", lambda: self._nav("resource"), accent=True).pack(side="left")
 
     def _section(self, title: str) -> None:
         tk.Label(
@@ -1058,6 +1749,12 @@ class Dashboard:
             self.root.focus_force()
         except tk.TclError:
             pass
+        # 托盘期间暂停了刷新，恢复窗口时立即补一次，避免看到旧数据
+        try:
+            self._refresh_groups()
+            self._refresh_resource_page()
+        except Exception:
+            pass
 
     # ---------------------------------------------------------------- 引擎
 
@@ -1075,12 +1772,16 @@ class Dashboard:
         self.paused = False
         self._sync_pause_ui()
 
-    def _stop_engine(self) -> None:
+    def _stop_engine(self) -> bool:
+        """停止引擎线程；返回线程是否已确实退出。"""
         if self.engine is not None:
             self.engine.request_stop()
         if self.engine_thread is not None:
-            self.engine_thread.join(timeout=3.0)
-        self.engine_thread = None
+            self.engine_thread.join(timeout=6.0)
+            alive = self.engine_thread.is_alive()
+            self.engine_thread = None
+            return not alive
+        return True
 
     def toggle_pause(self) -> None:
         if self.paused:
@@ -1128,7 +1829,10 @@ class Dashboard:
     def _tick(self) -> None:
         if self._quitting:
             return
-        self._refresh_groups()
+        # 收在托盘时窗口不可见，界面刷新没有意义，跳过以免白耗 CPU 与内存
+        if self.root.winfo_viewable():
+            self._refresh_groups()
+            self._refresh_resource_page()
         self._maybe_trim()
         self.root.after(1000, self._tick)
 
@@ -1155,13 +1859,14 @@ class Dashboard:
         if self._quitting:
             return
         self._quitting = True
-        self._stop_engine()
+        stopped = self._stop_engine()
         if self.tray is not None:
             self.tray.stop()
-        try:
-            self.store.close()
-        except Exception:
-            pass
+        if stopped:
+            try:
+                self.store.close()
+            except Exception:
+                pass
         try:
             self.root.destroy()
         except Exception:

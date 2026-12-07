@@ -1,0 +1,1196 @@
+"""资源管控内核：Job Object 硬限、EcoQoS 软降、指标采样、占空比冻结。
+
+三条硬约束（与项目底座一致）：
+1. 只在线程里干活，绝不为管控派生任何子进程；
+2. 只消费调用方给的进程组，不参与归属判定，也不触发终止；
+3. 所有约束都可撤销：组关闭或模块停用时把改过的东西恢复原样。
+
+能力边界（本机实测，详见 docs/资源管控方案.md）：
+- CPU / 内存：Job Object 硬限，对已在运行的进程也生效；
+- 磁盘 / GPU / 网络：Windows 用户态没有按进程配额，只能降调度权重并监测；
+- ``PROCESS_MODE_BACKGROUND_BEGIN`` 在 Win11 上返回 ERROR_INVALID_PARAMETER，
+  因此后台降级走 EcoQoS + BELOW_NORMAL，不用它。
+"""
+
+from __future__ import annotations
+
+import ctypes
+import re
+import threading
+import time
+from ctypes import wintypes
+from dataclasses import dataclass, field
+
+import psutil
+
+from . import resource_policy as policy
+from .config import Config, ResourceRule
+from .winutil import is_admin, is_in_windows_dir
+
+# ---------------------------------------------------------------- Win32 常量
+
+PROCESS_TERMINATE = 0x0001
+PROCESS_SET_QUOTA = 0x0100
+PROCESS_SET_INFORMATION = 0x0200
+PROCESS_SUSPEND_RESUME = 0x0800
+
+JOB_OBJECT_LIMIT_JOB_MEMORY = 0x00000200
+
+JOB_OBJECT_CPU_RATE_CONTROL_ENABLE = 0x1
+JOB_OBJECT_CPU_RATE_CONTROL_HARD_CAP = 0x4
+
+JobObjectExtendedLimitInformation = 9
+JobObjectCpuRateControlInformation = 15
+
+BELOW_NORMAL_PRIORITY_CLASS = 0x00004000
+NORMAL_PRIORITY_CLASS = 0x00000020
+
+ProcessPowerThrottling = 4
+POWER_THROTTLING_EXECUTION_SPEED = 0x1
+
+PDH_FMT_DOUBLE = 0x00000200
+PDH_MORE_DATA = 0x800007D2
+GPU_COUNTER = r"\GPU Engine(*)\Utilization Percentage"
+
+
+class _IO_COUNTERS(ctypes.Structure):
+    _fields_ = [
+        ("ReadOperationCount", ctypes.c_ulonglong),
+        ("WriteOperationCount", ctypes.c_ulonglong),
+        ("OtherOperationCount", ctypes.c_ulonglong),
+        ("ReadTransferCount", ctypes.c_ulonglong),
+        ("WriteTransferCount", ctypes.c_ulonglong),
+        ("OtherTransferCount", ctypes.c_ulonglong),
+    ]
+
+
+class _JOBOBJECT_BASIC_LIMIT_INFORMATION(ctypes.Structure):
+    _fields_ = [
+        ("PerProcessUserTimeLimit", ctypes.c_int64),
+        ("PerJobUserTimeLimit", ctypes.c_int64),
+        ("LimitFlags", wintypes.DWORD),
+        ("MinimumWorkingSetSize", ctypes.c_size_t),
+        ("MaximumWorkingSetSize", ctypes.c_size_t),
+        ("ActiveProcessLimit", wintypes.DWORD),
+        ("Affinity", ctypes.c_size_t),
+        ("PriorityClass", wintypes.DWORD),
+        ("SchedulingClass", wintypes.DWORD),
+    ]
+
+
+class _JOBOBJECT_EXTENDED_LIMIT_INFORMATION(ctypes.Structure):
+    _fields_ = [
+        ("BasicLimitInformation", _JOBOBJECT_BASIC_LIMIT_INFORMATION),
+        ("IoInfo", _IO_COUNTERS),
+        ("ProcessMemoryLimit", ctypes.c_size_t),
+        ("JobMemoryLimit", ctypes.c_size_t),
+        ("PeakProcessMemoryUsed", ctypes.c_size_t),
+        ("PeakJobMemoryUsed", ctypes.c_size_t),
+    ]
+
+
+class _JOBOBJECT_CPU_RATE_CONTROL_INFORMATION(ctypes.Structure):
+    """8 字节：DWORD ControlFlags + union{DWORD CpuRate}。
+
+    写成 5 个 DWORD（20 字节）会让 SetInformationJobObject 返回
+    ERROR_BAD_LENGTH(24)——这是本项目踩过的坑，别再改回去。
+    """
+
+    _fields_ = [
+        ("ControlFlags", wintypes.DWORD),
+        ("CpuRate", wintypes.DWORD),
+    ]
+
+
+class _POWER_THROTTLING_STATE(ctypes.Structure):
+    _fields_ = [
+        ("Version", wintypes.DWORD),
+        ("ControlMask", wintypes.DWORD),
+        ("StateMask", wintypes.DWORD),
+    ]
+
+
+class _PDH_COUNTER_VALUE(ctypes.Structure):
+    _fields_ = [("CStatus", wintypes.DWORD), ("doubleValue", ctypes.c_double)]
+
+
+class _PDH_COUNTER_VALUE_ITEM(ctypes.Structure):
+    _fields_ = [("szName", wintypes.LPWSTR), ("FmtValue", _PDH_COUNTER_VALUE)]
+
+
+try:  # pragma: no cover - 非 Windows 环境下整块降级
+    _kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    _ntdll = ctypes.WinDLL("ntdll")
+    _pdh = ctypes.WinDLL("pdh")
+except (AttributeError, OSError):  # pragma: no cover
+    _kernel32 = _ntdll = _pdh = None
+
+if _kernel32 is not None:  # pragma: no cover - 原型声明，避免 HANDLE 被截断成 32 位
+    _kernel32.CreateJobObjectW.restype = wintypes.HANDLE
+    _kernel32.CreateJobObjectW.argtypes = [ctypes.c_void_p, wintypes.LPCWSTR]
+    _kernel32.OpenProcess.restype = wintypes.HANDLE
+    _kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+    _kernel32.SetInformationJobObject.restype = wintypes.BOOL
+    _kernel32.SetInformationJobObject.argtypes = [
+        wintypes.HANDLE,
+        ctypes.c_int,
+        ctypes.c_void_p,
+        wintypes.DWORD,
+    ]
+    _kernel32.AssignProcessToJobObject.restype = wintypes.BOOL
+    _kernel32.AssignProcessToJobObject.argtypes = [wintypes.HANDLE, wintypes.HANDLE]
+    _kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+    _kernel32.SetPriorityClass.restype = wintypes.BOOL
+    _kernel32.SetPriorityClass.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+    _kernel32.SetProcessInformation.restype = wintypes.BOOL
+    _kernel32.SetProcessInformation.argtypes = [
+        wintypes.HANDLE,
+        ctypes.c_int,
+        ctypes.c_void_p,
+        wintypes.DWORD,
+    ]
+    _kernel32.GetProcessInformation.restype = wintypes.BOOL
+    _kernel32.GetProcessInformation.argtypes = [
+        wintypes.HANDLE,
+        ctypes.c_int,
+        ctypes.c_void_p,
+        wintypes.DWORD,
+    ]
+    _ntdll.NtSuspendProcess.argtypes = [wintypes.HANDLE]
+    _ntdll.NtResumeProcess.argtypes = [wintypes.HANDLE]
+    # PDH 返回 PDH_STATUS(按无符号处理)，用 c_long 会被当成负数，导致
+    # "缓冲区不足"的 0x800007D2 判不出来。
+    _pdh.PdhOpenQueryW.restype = ctypes.c_uint32
+    _pdh.PdhAddEnglishCounterW.restype = ctypes.c_uint32
+    _pdh.PdhCollectQueryData.restype = ctypes.c_uint32
+    _pdh.PdhGetFormattedCounterArrayW.restype = ctypes.c_uint32
+
+PROCESS_QUERY_LIMITED = 0x1000
+
+_PID_RE = re.compile(r"pid_(\d+)_")
+
+
+def _last_error() -> int:
+    try:
+        return ctypes.get_last_error()
+    except Exception:  # pragma: no cover
+        return 0
+
+
+# ---------------------------------------------------------------- Job Object
+
+
+class JobControl:
+    """一个进程组对应的 Job 对象：CPU 硬限 + 整组内存上限。"""
+
+    def __init__(self) -> None:
+        if _kernel32 is None:
+            raise OSError("Job Object 不可用")
+        self.handle = _kernel32.CreateJobObjectW(None, None)
+        if not self.handle:
+            raise OSError(f"CreateJobObject 失败：{_last_error()}")
+
+    def apply(self, cpu_rate_value: int, mem_total_bytes: int) -> tuple[bool, str]:
+        """设置限制。只写非零项——撤销靠关闭 Job 句柄完成。
+
+        传 0 给 SetInformationJobObject 的 CPU 速率控制会返回
+        ERROR_INVALID_PARAMETER(87)，所以这里不做"写零撤销"。
+        """
+        problems: list[str] = []
+        if cpu_rate_value > 0 and not self.set_cpu(cpu_rate_value):
+            problems.append(f"cpu:{_last_error()}")
+        if mem_total_bytes > 0 and not self.set_memory(mem_total_bytes):
+            problems.append(f"mem:{_last_error()}")
+        return (not problems, ",".join(problems))
+
+    def set_cpu(self, rate: int) -> bool:
+        flags = 0
+        if rate > 0:
+            flags = JOB_OBJECT_CPU_RATE_CONTROL_ENABLE | JOB_OBJECT_CPU_RATE_CONTROL_HARD_CAP
+        info = _JOBOBJECT_CPU_RATE_CONTROL_INFORMATION(ControlFlags=flags, CpuRate=max(0, rate))
+        return bool(
+            _kernel32.SetInformationJobObject(
+                self.handle,
+                JobObjectCpuRateControlInformation,
+                ctypes.byref(info),
+                ctypes.sizeof(info),
+            )
+        )
+
+    def set_memory(self, total_bytes: int) -> bool:
+        info = _JOBOBJECT_EXTENDED_LIMIT_INFORMATION()
+        if total_bytes > 0:
+            info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_JOB_MEMORY
+            info.JobMemoryLimit = total_bytes
+        return bool(
+            _kernel32.SetInformationJobObject(
+                self.handle,
+                JobObjectExtendedLimitInformation,
+                ctypes.byref(info),
+                ctypes.sizeof(info),
+            )
+        )
+
+    def assign(self, pid: int) -> tuple[bool, int]:
+        """把进程放进 Job。返回 (是否成功, 错误码)。"""
+        handle = _kernel32.OpenProcess(PROCESS_SET_QUOTA | PROCESS_TERMINATE, False, int(pid))
+        if not handle:
+            return (False, _last_error())
+        try:
+            ok = bool(_kernel32.AssignProcessToJobObject(self.handle, handle))
+            return (ok, 0 if ok else _last_error())
+        finally:
+            _kernel32.CloseHandle(handle)
+
+    def close(self) -> None:
+        if self.handle:
+            try:
+                _kernel32.CloseHandle(self.handle)
+            except Exception:  # pragma: no cover
+                pass
+            self.handle = None
+
+
+def set_background(pid: int) -> bool:
+    """EcoQoS + BELOW_NORMAL：降 CPU/磁盘/GPU 调度权重，不冻结、不卡界面。"""
+    if _kernel32 is None:
+        return False
+    handle = _kernel32.OpenProcess(PROCESS_SET_INFORMATION, False, int(pid))
+    if not handle:
+        return False
+    try:
+        _kernel32.SetPriorityClass(handle, BELOW_NORMAL_PRIORITY_CLASS)
+        state = _POWER_THROTTLING_STATE(
+            Version=1,
+            ControlMask=POWER_THROTTLING_EXECUTION_SPEED,
+            StateMask=POWER_THROTTLING_EXECUTION_SPEED,
+        )
+        ok = _kernel32.SetProcessInformation(
+            handle, ProcessPowerThrottling, ctypes.byref(state), ctypes.sizeof(state)
+        )
+        return bool(ok)
+    except Exception:  # pragma: no cover
+        return False
+    finally:
+        _kernel32.CloseHandle(handle)
+
+
+def clear_background(pid: int) -> None:
+    """恢复普通优先级——只对我们改过的组调用。"""
+    if _kernel32 is None:
+        return
+    handle = _kernel32.OpenProcess(PROCESS_SET_INFORMATION, False, int(pid))
+    if not handle:
+        return
+    try:
+        _kernel32.SetPriorityClass(handle, NORMAL_PRIORITY_CLASS)
+        state = _POWER_THROTTLING_STATE(
+            Version=1,
+            ControlMask=POWER_THROTTLING_EXECUTION_SPEED,
+            StateMask=0,
+        )
+        _kernel32.SetProcessInformation(
+            handle, ProcessPowerThrottling, ctypes.byref(state), ctypes.sizeof(state)
+        )
+    except Exception:  # pragma: no cover
+        pass
+    finally:
+        _kernel32.CloseHandle(handle)
+
+
+def read_power_throttling(pid: int) -> int:
+    """读回 EcoQoS 状态（验收用）：0 关、1 开、-1 读不到。"""
+    if _kernel32 is None:
+        return -1
+    handle = _kernel32.OpenProcess(PROCESS_QUERY_LIMITED | PROCESS_SET_INFORMATION, False, int(pid))
+    if not handle:
+        return -1
+    try:
+        state = _POWER_THROTTLING_STATE()
+        state.Version = 1  # 不写版本号 GetProcessInformation 会返回 ERROR_INVALID_PARAMETER(87)
+        size = ctypes.sizeof(state)
+        ok = _kernel32.GetProcessInformation(
+            handle, ProcessPowerThrottling, ctypes.byref(state), size
+        )
+        if not ok:
+            return -1
+        return 1 if state.StateMask & POWER_THROTTLING_EXECUTION_SPEED else 0
+    finally:
+        _kernel32.CloseHandle(handle)
+
+
+def _open_suspend(pid: int):
+    if _kernel32 is None:
+        return None
+    return _kernel32.OpenProcess(PROCESS_SUSPEND_RESUME, False, int(pid)) or None
+
+
+def _suspend(handle) -> None:
+    if handle and _ntdll is not None:
+        _ntdll.NtSuspendProcess(handle)
+
+
+def _resume(handle) -> None:
+    if handle and _ntdll is not None:
+        _ntdll.NtResumeProcess(handle)
+
+
+# ---------------------------------------------------------------- 指标采样
+
+
+class _PROCESS_MEMORY_COUNTERS(ctypes.Structure):
+    _fields_ = [
+        ("cb", wintypes.DWORD),
+        ("PageFaultCount", wintypes.DWORD),
+        ("PeakWorkingSetSize", ctypes.c_size_t),
+        ("WorkingSetSize", ctypes.c_size_t),
+        ("QuotaPeakPagedPoolUsage", ctypes.c_size_t),
+        ("QuotaPagedPoolUsage", ctypes.c_size_t),
+        ("QuotaPeakNonPagedPoolUsage", ctypes.c_size_t),
+        ("QuotaNonPagedPoolUsage", ctypes.c_size_t),
+        ("PagefileUsage", ctypes.c_size_t),
+        ("PeakPagefileUsage", ctypes.c_size_t),
+    ]
+
+
+try:  # pragma: no cover - 非 Windows 环境下走 psutil 兜底
+    _psapi = ctypes.WinDLL("psapi", use_last_error=True)
+except (AttributeError, OSError):  # pragma: no cover
+    _psapi = None
+
+if _psapi is not None:  # pragma: no cover
+    _psapi.GetProcessMemoryInfo.restype = wintypes.BOOL
+    _psapi.GetProcessMemoryInfo.argtypes = [
+        wintypes.HANDLE,
+        ctypes.POINTER(_PROCESS_MEMORY_COUNTERS),
+        wintypes.DWORD,
+    ]
+
+if _kernel32 is not None:  # pragma: no cover
+    _kernel32.GetProcessTimes.restype = wintypes.BOOL
+    _kernel32.GetProcessTimes.argtypes = [
+        wintypes.HANDLE,
+        ctypes.POINTER(wintypes.FILETIME),
+        ctypes.POINTER(wintypes.FILETIME),
+        ctypes.POINTER(wintypes.FILETIME),
+        ctypes.POINTER(wintypes.FILETIME),
+    ]
+    _kernel32.GetProcessIoCounters.restype = wintypes.BOOL
+    _kernel32.GetProcessIoCounters.argtypes = [
+        wintypes.HANDLE,
+        ctypes.POINTER(_IO_COUNTERS),
+    ]
+
+
+def _filetime_100ns(value: "wintypes.FILETIME") -> int:
+    return (value.dwHighDateTime << 32) | value.dwLowDateTime
+
+
+def _native_proc_stats(pid: int) -> tuple[float, float, int, int] | None:
+    """一次 OpenProcess 读 CPU/内存/磁盘三项，约 0.01ms；失败返回 None。"""
+    handle = _kernel32.OpenProcess(PROCESS_QUERY_LIMITED, False, int(pid))
+    if not handle:
+        return None
+    try:
+        creation, exit_, kernel, user = (
+            wintypes.FILETIME(),
+            wintypes.FILETIME(),
+            wintypes.FILETIME(),
+            wintypes.FILETIME(),
+        )
+        if not _kernel32.GetProcessTimes(
+            handle,
+            ctypes.byref(creation),
+            ctypes.byref(exit_),
+            ctypes.byref(kernel),
+            ctypes.byref(user),
+        ):
+            return None
+        cpu = (_filetime_100ns(kernel) + _filetime_100ns(user)) / 1e7
+        memory = _PROCESS_MEMORY_COUNTERS()
+        memory.cb = ctypes.sizeof(_PROCESS_MEMORY_COUNTERS)
+        if not _psapi.GetProcessMemoryInfo(handle, ctypes.byref(memory), memory.cb):
+            return None
+        io = _IO_COUNTERS()
+        if not _kernel32.GetProcessIoCounters(handle, ctypes.byref(io)):
+            io.ReadTransferCount = io.WriteTransferCount = 0
+        return cpu, float(memory.WorkingSetSize), int(io.ReadTransferCount), int(io.WriteTransferCount)
+    finally:
+        _kernel32.CloseHandle(handle)
+
+
+class Metrics:
+    """逐进程 CPU/内存/磁盘采样，按 pid 保存上一次读数算增量。
+
+    用 Win32 一次 OpenProcess 读三项：200 多个进程一轮约 5ms；
+    走 psutil 逐个查同一批要 1000ms，差距两个数量级，不能用。
+    """
+
+    def __init__(self) -> None:
+        self._prev: dict[int, tuple[float, float, float, float]] = {}
+        self._native = _kernel32 is not None and _psapi is not None
+
+    def sample(self, pids: list[int], now: float) -> dict[int, dict[str, float]]:
+        cores = psutil.cpu_count(logical=True) or 1
+        result: dict[int, dict[str, float]] = {}
+        seen: set[int] = set()
+        for pid in pids:
+            raw = _native_proc_stats(pid) if self._native else self._psutil_stats(pid)
+            if raw is None:
+                continue
+            cpu, rss, read_bytes, write_bytes = raw
+            seen.add(pid)
+            prev = self._prev.get(pid)
+            self._prev[pid] = (now, cpu, read_bytes, write_bytes)
+            cpu_pct = 0.0
+            read_bps = 0.0
+            write_bps = 0.0
+            if prev is not None:
+                span = now - prev[0]
+                if span > 0.05:
+                    cpu_pct = max(0.0, (cpu - prev[1]) / span / cores * 100.0)
+                    read_bps = max(0.0, (read_bytes - prev[2]) / span)
+                    write_bps = max(0.0, (write_bytes - prev[3]) / span)
+            result[pid] = {
+                "cpu": min(100.0, cpu_pct),
+                "rss_mb": rss / 1024 / 1024,
+                "read_bps": read_bps,
+                "write_bps": write_bps,
+            }
+        for pid in [p for p in self._prev if p not in seen]:
+            self._prev.pop(pid, None)
+        return result
+
+    @staticmethod
+    def _psutil_stats(pid: int) -> tuple[float, float, int, int] | None:
+        try:
+            proc = psutil.Process(pid)
+            cpu = sum(proc.cpu_times()[:2])
+            mem = proc.memory_info()
+            io = proc.io_counters()
+        except (psutil.Error, OSError):
+            return None
+        return cpu, float(mem.rss), int(io.read_bytes), int(io.write_bytes)
+
+    def forget(self, pids: list[int]) -> None:
+        for pid in pids:
+            self._prev.pop(pid, None)
+
+
+def count_connections(pid: int) -> int:
+    """连接数（inet）。单次约 6ms，只在配置了 net 规则且到期时才调用。"""
+    try:
+        return len(psutil.Process(pid).net_connections(kind="inet"))
+    except (psutil.Error, OSError):
+        return 0
+
+
+# ---------------------------------------------------------------- GPU 采样
+
+
+class GpuSampler:
+    """PDH 读 GPU 占用。首次加载约 2.3 秒，因此必须独立线程 + 懒加载。"""
+
+    def __init__(self, interval: float = 10.0) -> None:
+        self.interval = max(2.0, float(interval))
+        self.values: dict[int, float] = {}
+        self.available: bool | None = None
+        self._thread: threading.Thread | None = None
+        self._stop = threading.Event()
+        self._lock = threading.Lock()
+
+    def ensure_started(self) -> None:
+        if self._thread is not None or self.available is False:
+            return
+        self._thread = threading.Thread(target=self._run, name="gpu", daemon=True)
+        self._thread.start()
+
+    def stop(self) -> None:
+        self._stop.set()
+
+    def snapshot(self) -> dict[int, float]:
+        with self._lock:
+            return dict(self.values)
+
+    # -- 内部 --
+    def _run(self) -> None:  # pragma: no cover - 需要真实 GPU
+        query = ctypes.c_void_p()
+        counter = ctypes.c_void_p()
+        try:
+            if _pdh.PdhOpenQueryW(None, 0, ctypes.byref(query)) != 0:
+                self.available = False
+                return
+            if (
+                _pdh.PdhAddEnglishCounterW(
+                    query, GPU_COUNTER, 0, ctypes.byref(counter)
+                )
+                != 0
+            ):
+                self.available = False
+                _pdh.PdhCloseQuery(query)
+                return
+            _pdh.PdhCollectQueryData(query)  # 首帧：约 2 秒
+            self._stop.wait(1.0)
+            attempts = 0
+            while not self._stop.is_set():
+                if _pdh.PdhCollectQueryData(query) == 0:
+                    values = self._read(counter)
+                    with self._lock:
+                        self.values = values
+                    if values:
+                        self.available = True
+                    else:
+                        attempts += 1
+                        if attempts >= 3:
+                            # 这台机器没有可读的 GPU 引擎实例：标记不可用，不再空转
+                            self.available = False
+                            return
+                self._stop.wait(self.interval)
+        except Exception:
+            self.available = False
+        finally:
+            if query:
+                try:
+                    _pdh.PdhCloseQuery(query)
+                except Exception:
+                    pass
+
+    @staticmethod
+    def _read(counter) -> dict[int, float]:
+        size = wintypes.DWORD(0)
+        count = wintypes.DWORD(0)
+        code = _pdh.PdhGetFormattedCounterArrayW(
+            counter, PDH_FMT_DOUBLE, ctypes.byref(size), ctypes.byref(count), None
+        )
+        if code not in (0, PDH_MORE_DATA) or not size.value:
+            return {}
+        buffer = ctypes.create_string_buffer(size.value)
+        items = ctypes.cast(buffer, ctypes.POINTER(_PDH_COUNTER_VALUE_ITEM))
+        code = _pdh.PdhGetFormattedCounterArrayW(
+            counter, PDH_FMT_DOUBLE, ctypes.byref(size), ctypes.byref(count), items
+        )
+        if code != 0:
+            return {}
+        totals: dict[int, float] = {}
+        for index in range(count.value):
+            item = items[index]
+            match = _PID_RE.search(item.szName or "")
+            if not match:
+                continue
+            pid = int(match.group(1))
+            value = item.FmtValue.doubleValue
+            # 同一进程可能同时占多个引擎（3D/拷贝/编解码），求和后按 100 封顶
+            if value > 0:
+                totals[pid] = min(100.0, totals.get(pid, 0.0) + value)
+        return totals
+
+
+# ---------------------------------------------------------------- 占空比冻结
+
+
+class Throttler(threading.Thread):
+    """周期性挂起/恢复受控进程。
+
+    只有存在处于冻结态的组时才真正循环；空闲时 0.5 秒等一次事件，几乎没有开销。
+    一个线程管所有组，不为任何一个组派生进程。
+    """
+
+    TICK = 0.03
+
+    def __init__(self) -> None:
+        super().__init__(name="throttle", daemon=True)
+        self._lock = threading.Lock()
+        self._jobs: dict[int, dict] = {}
+        self._stop = threading.Event()
+
+    def set_job(self, gid: int, pids: list[int], run_ms: int, period_ms: int) -> None:
+        with self._lock:
+            job = self._jobs.get(gid)
+            if job is None:
+                job = {
+                    "handles": {},
+                    "pids": [],
+                    "run": max(0.06, run_ms / 1000.0),
+                    "period": max(0.1, period_ms / 1000.0),
+                    "phase": "run",
+                    "until": time.perf_counter() + period_ms / 1000.0,
+                    "throttled": 0.0,
+                    "since": 0.0,
+                }
+                self._jobs[gid] = job
+            job["run"] = max(0.06, run_ms / 1000.0)
+            job["period"] = max(0.1, period_ms / 1000.0)
+            self._sync_pids(job, pids)
+
+    def clear_job(self, gid: int) -> float:
+        with self._lock:
+            job = self._jobs.pop(gid, None)
+        if job is None:
+            return 0.0
+        self._release(job)
+        return float(job.get("throttled", 0.0))
+
+    def throttled_seconds(self, gid: int) -> float:
+        with self._lock:
+            job = self._jobs.get(gid)
+            return float(job.get("throttled", 0.0)) if job else 0.0
+
+    def clear_all(self) -> None:
+        with self._lock:
+            jobs = list(self._jobs.values())
+            self._jobs.clear()
+        for job in jobs:
+            self._release(job)
+        self._stop.set()
+
+    @property
+    def active(self) -> bool:
+        with self._lock:
+            return bool(self._jobs)
+
+    def _sync_pids(self, job: dict, pids: list[int]) -> None:
+        wanted = set(pids)
+        for pid in list(job["handles"]):
+            if pid not in wanted:
+                handle = job["handles"].pop(pid)
+                _resume(handle)
+                _kernel32.CloseHandle(handle)
+        for pid in wanted:
+            if pid in job["handles"]:
+                continue
+            handle = _open_suspend(pid)
+            if handle:
+                job["handles"][pid] = handle
+                if job["phase"] == "pause":
+                    _suspend(handle)
+        job["pids"] = sorted(wanted)
+
+    @staticmethod
+    def _release(job: dict) -> None:
+        for pid, handle in list(job["handles"].items()):
+            _resume(handle)
+            if _kernel32 is not None:
+                _kernel32.CloseHandle(handle)
+        job["handles"].clear()
+        job["pids"] = []
+
+    def run(self) -> None:
+        while not self._stop.is_set():
+            with self._lock:
+                if not self._jobs:
+                    self._stop.wait(0.5)
+                    continue
+                now = time.perf_counter()
+                for job in self._jobs.values():
+                    if now < job["until"]:
+                        continue
+                    if job["phase"] == "run":
+                        for handle in job["handles"].values():
+                            _suspend(handle)
+                        job["phase"] = "pause"
+                        job["since"] = now
+                        job["until"] = now + max(0.0, job["period"] - job["run"])
+                    else:
+                        for handle in job["handles"].values():
+                            _resume(handle)
+                        job["throttled"] += max(0.0, now - job["since"])
+                        job["phase"] = "run"
+                        job["until"] = now + job["run"]
+            self._stop.wait(self.TICK)
+
+
+# ---------------------------------------------------------------- 管控状态
+
+# 这些进程动一下就可能让整机不稳定，不纳入"逐进程管控"清单
+SYSTEM_NAMES = frozenset(
+    {
+        "system",
+        "system idle process",
+        "registry",
+        "smss.exe",
+        "csrss.exe",
+        "wininit.exe",
+        "winlogon.exe",
+        "services.exe",
+        "lsass.exe",
+        "lsaiso.exe",
+        "svchost.exe",
+        "fontdrvhost.exe",
+        "dwm.exe",
+        "memory compression",
+        "secure system",
+        "msmpeng.exe",
+        "nissrv.exe",
+        "wininit.exe",
+        "audiodg.exe",
+        "wudfhost.exe",
+        "searchindexer.exe",
+        "sihost.exe",
+        "taskhostw.exe",
+        "ctfmon.exe",
+    }
+)
+
+
+def _under_windows(path: str) -> bool:
+    try:
+        return is_in_windows_dir(path)
+    except Exception:  # pragma: no cover - 路径异常时按可管控处理
+        return False
+
+
+@dataclass
+class _State:
+    gid: int
+    name: str
+    root_pid: int
+    kind: str = "group"  # group＝应用组；proc＝未归组的单个进程
+    exe: str = ""
+    rule: ResourceRule | None = None
+    job: JobControl | None = None
+    cpu_rate: int = 0
+    mem_bytes: int = 0
+    background: bool = False
+    background_pids: set[int] = field(default_factory=set)
+    assigned: set[int] = field(default_factory=set)
+    cpu: float = 0.0
+    mem_mb: float = 0.0
+    disk_bps: float = 0.0
+    gpu: float = 0.0
+    conns: int = 0
+    members: int = 0
+    warn: set[str] = field(default_factory=set)
+    throttling: bool = False
+    throttled: float = 0.0
+
+
+class ResourceManager:
+    """把策略落到进程组上：建组即施限、关组即释放、按周期采样。"""
+
+    WARN_COOLDOWN = 60.0
+    MAX_MEMBERS = 600
+
+    def __init__(self, cfg: Config, log) -> None:
+        self.cfg = cfg
+        self._log = log
+        self.enabled = bool(cfg.resource_control_enabled)
+        self.admin = is_admin()
+        self.rules = list(cfg.resource_rules)
+        self.metrics = Metrics()
+        self.gpu = GpuSampler(cfg.resource_gpu_sample_seconds)
+        self.throttler = Throttler()
+        self.throttler.start()
+        self._states: dict[int, _State] = {}
+        self._next_sample = 0.0
+        self._next_net = 0.0
+        self._next_gpu = 0.0
+        self._warn_at: dict[tuple[int, str], float] = {}
+        self._denied: set[tuple[int, str]] = set()
+        self._gpu_wanted = False
+
+    # ---------- 生命周期 ----------
+
+    def on_group(self, group) -> None:
+        if not self.enabled or group.gid in self._states:
+            return
+        state = _State(
+            gid=group.gid,
+            name=group.root_name,
+            root_pid=group.root_pid,
+            kind="group",
+            exe=getattr(group, "root_exe", "") or "",
+        )
+        self._states[group.gid] = state
+        rule = policy.match_rule(self.rules, group.root_name, group.root_exe)
+        state.rule = rule
+        if rule is None:
+            return
+        if policy.needs_gpu(rule):
+            self._gpu_wanted = True
+            self.gpu.ensure_started()
+        self._apply_limits(state)
+        if rule.background:
+            self._soft(state, group.root_pid)
+
+    def on_member(self, group, pid: int) -> None:
+        state = self._states.get(group.gid)
+        if state is None or state.rule is None:
+            return
+        if len(state.assigned) < self.MAX_MEMBERS:
+            self._assign(state, pid)
+        if state.rule.background:
+            self._soft(state, pid)
+
+    def on_group_closed(self, gid: int) -> None:
+        state = self._states.pop(gid, None)
+        if state is None:
+            return
+        self._release_state(state)
+
+    def _release_state(self, state: _State) -> None:
+        if state.throttling:
+            state.throttled += self.throttler.clear_job(state.gid)
+            state.throttling = False
+        if state.job is not None:
+            state.job.close()
+            state.job = None
+        for pid in list(state.background_pids):
+            clear_background(pid)
+        state.background_pids.clear()
+        self.metrics.forget(list(state.assigned))
+        if state.rule is not None and (state.cpu_rate or state.mem_bytes or state.background):
+            self._log(
+                "resource_released",
+                gid=state.gid,
+                name=state.name,
+                result="released",
+                detail=policy.describe(state.rule),
+            )
+
+    def shutdown(self) -> None:
+        for gid in list(self._states):
+            self.on_group_closed(gid)
+        self.throttler.clear_all()
+        self.gpu.stop()
+
+    # ---------- 未归组的独立进程 ----------
+
+    def _sync_processes(self, active: list, procs: dict) -> None:
+        """把没有进入任何应用组的普通进程也纳入可管控范围（界面可逐个设限）。
+
+        组内进程归组管，不重复设限；系统进程、铲屎官自身、已在作业里的进程一律跳过。
+        """
+        if procs is None:
+            return
+        in_group: set[int] = set()
+        for group in active:
+            in_group.update(group.members)
+        alive: set[int] = set()
+        for pid, info in procs.items():
+            if pid in in_group or not self._controllable(info):
+                continue
+            alive.add(pid)
+            key = -pid
+            if key in self._states:
+                continue
+            state = _State(
+                gid=key,
+                name=getattr(info, "name", str(pid)),
+                root_pid=pid,
+                kind="proc",
+                exe=getattr(info, "exe", "") or "",
+            )
+            self._states[key] = state
+            rule = policy.match_rule(self.rules, state.name, state.exe)
+            state.rule = rule
+            if rule is None:
+                continue
+            if policy.needs_gpu(rule):
+                self._gpu_wanted = True
+                self.gpu.ensure_started()
+            self._apply_limits(state)
+            if rule.background:
+                self._soft(state, pid)
+        for key, state in list(self._states.items()):
+            if state.kind == "proc" and state.root_pid not in alive:
+                self._states.pop(key, None)
+                self._release_state(state)
+
+    def _controllable(self, info) -> bool:
+        pid = getattr(info, "pid", 0)
+        if pid <= 4:
+            return False
+        name = str(getattr(info, "name", "") or "").lower()
+        if name in SYSTEM_NAMES:
+            return False
+        exe = str(getattr(info, "exe", "") or "")
+        if exe and _under_windows(exe):
+            return False
+        return True
+
+    # ---------- 施限 ----------
+
+    def _apply_limits(self, state: _State) -> None:
+        rule = state.rule
+        if rule is None:
+            return
+        cpu_rate, mem_bytes = policy.limits(rule)
+        state.cpu_rate, state.mem_bytes = cpu_rate, mem_bytes
+        if not (cpu_rate or mem_bytes):
+            return
+        # 不做"非管理员直接放弃"：把同一个用户自己的进程放进 Job 不需要提权，
+        # 真正缺权限时 AssignProcessToJobObject 会返回 5，按结果如实记录即可。
+        try:
+            job = JobControl()
+        except OSError as exc:
+            self._deny(state, "job_create", f"创建 Job 失败：{exc}")
+            return
+        ok, err = job.apply(cpu_rate, mem_bytes)
+        if not ok:
+            job.close()
+            self._deny(state, "apply", f"设置上限失败（{err}）")
+            return
+        state.job = job
+        self._assign(state, state.root_pid)
+        self._log(
+            "resource_applied",
+            gid=state.gid,
+            name=state.name,
+            result="applied",
+            detail=policy.describe(rule),
+        )
+
+    def _assign(self, state: _State, pid: int) -> None:
+        if state.job is None or pid in state.assigned:
+            return
+        ok, err = state.job.assign(pid)
+        if ok:
+            state.assigned.add(pid)
+        elif err == 5:
+            self._deny(state, "job_conflict", "进程已在别的作业里，改用后台降级")
+        else:
+            self._deny(state, f"assign:{err}", f"加入作业失败（错误码 {err}）")
+
+    def _soft(self, state: _State, pid: int) -> None:
+        if pid in state.background_pids:
+            return
+        if set_background(pid):
+            state.background_pids.add(pid)
+            if state.rule is not None and not (state.cpu_rate or state.mem_bytes):
+                self._log(
+                    "resource_applied",
+                    gid=state.gid,
+                    name=state.name,
+                    result="background",
+                    detail="已在后台降级运行（EcoQoS + 低优先级）",
+                )
+
+    def _deny(self, state: _State, key: str, detail: str) -> None:
+        token = (state.gid, key)
+        if token in self._denied:
+            return
+        self._denied.add(token)
+        self._log(
+            "resource_denied",
+            gid=state.gid,
+            name=state.name,
+            result=key,
+            detail=detail,
+        )
+
+    # ---------- 周期任务 ----------
+
+    def tick(self, groups: dict, procs: dict | None = None, now: float | None = None) -> None:
+        if not self.enabled:
+            return
+        now = time.time() if now is None else now
+        active = [g for g in groups.values() if getattr(g, "status", "") != "closed"]
+        for group in active:
+            if group.gid not in self._states:
+                self.on_group(group)
+        self._sync_processes(active, procs or {})
+        states = [self._states[g.gid] for g in active if g.gid in self._states]
+        states += [s for s in self._states.values() if s.kind == "proc"]
+
+        if now >= self._next_sample:
+            self._next_sample = now + self.cfg.resource_sample_seconds
+            self._sample(active, now)
+        if self._gpu_wanted and now >= self._next_gpu:
+            self._next_gpu = now + self.cfg.resource_gpu_sample_seconds
+            self._sample_gpu(states)
+        if now >= self._next_net:
+            self._next_net = now + self.cfg.resource_net_sample_seconds
+            self._sample_net(states)
+        for state in states:
+            self._evaluate(state)
+
+    def _sample(self, active: list, now: float) -> None:
+        mapping: list[tuple[int, int]] = []
+        for group in active:
+            for pid in group.members:
+                if len(mapping) >= self.MAX_MEMBERS:
+                    break
+                mapping.append((group.gid, pid))
+        for state in self._states.values():
+            if state.kind != "proc":
+                continue
+            if len(mapping) >= self.MAX_MEMBERS:
+                break
+            mapping.append((state.gid, state.root_pid))
+        data = self.metrics.sample([pid for _gid, pid in mapping], now)
+        totals: dict[int, dict[str, float]] = {}
+        for gid, pid in mapping:
+            item = data.get(pid)
+            if item is None:
+                continue
+            bucket = totals.setdefault(gid, {"cpu": 0.0, "mem": 0.0, "disk": 0.0, "n": 0})
+            bucket["cpu"] += item["cpu"]
+            bucket["mem"] += item["rss_mb"]
+            bucket["disk"] += item["read_bps"] + item["write_bps"]
+            bucket["n"] += 1
+        for gid, state in self._states.items():
+            bucket = totals.get(gid)
+            if bucket is None:
+                state.cpu = state.mem_mb = state.disk_bps = 0.0
+                state.members = 0
+                continue
+            state.cpu = min(100.0, bucket["cpu"])
+            state.mem_mb = bucket["mem"]
+            state.disk_bps = bucket["disk"]
+            state.members = int(bucket["n"])
+
+    def _sample_gpu(self, states: list[_State]) -> None:
+        values = self.gpu.snapshot()
+        for state in states:
+            state.gpu = values.get(state.root_pid, 0.0)
+
+    def _sample_net(self, states: list[_State]) -> None:
+        for state in states:
+            rule = state.rule
+            if not policy.needs_net(rule):
+                continue
+            total = count_connections(state.root_pid)
+            for pid in list(state.assigned)[:20]:
+                if pid != state.root_pid:
+                    total += count_connections(pid)
+            state.conns = total
+
+    def _evaluate(self, state: _State) -> None:
+        rule = state.rule
+        if rule is None:
+            return
+        self._check(state, "cpu", state.cpu, rule.cpu_percent,
+                    f"CPU 用到 {state.cpu:.1f}%，超过 {rule.cpu_percent:g}% 上限")
+        self._check(state, "mem", state.mem_mb, rule.mem_mb,
+                    f"内存用到 {state.mem_mb:.0f}MB，超过 {rule.mem_mb}MB 上限")
+        self._check(state, "gpu", state.gpu, rule.gpu_warn_percent,
+                    f"显卡占用 {state.gpu:.0f}%，超过 {rule.gpu_warn_percent:g}% 告警线")
+        self._check(state, "net", state.conns, rule.net_warn_conns,
+                    f"连接数 {state.conns}，超过 {rule.net_warn_conns} 告警线")
+        self._update_duty(state)
+
+    def _check(self, state: _State, key: str, value: float, threshold: float, text: str) -> None:
+        if threshold <= 0:
+            return
+        if value > threshold:
+            if key in state.warn:
+                return
+            token = (state.gid, key)
+            now = time.time()
+            if now - self._warn_at.get(token, 0.0) < self.WARN_COOLDOWN:
+                return
+            self._warn_at[token] = now
+            state.warn.add(key)
+            self._log(
+                "resource_warn",
+                gid=state.gid,
+                name=state.name,
+                result=key,
+                detail=text,
+            )
+        elif key in state.warn and value <= threshold * 0.9:
+            state.warn.discard(key)
+
+    def _update_duty(self, state: _State) -> None:
+        rule = state.rule
+        if rule is None or rule.duty_when == "off":
+            if state.throttling:
+                state.throttled += self.throttler.clear_job(state.gid)
+                state.throttling = False
+            return
+        trigger = False
+        if rule.duty_when == "gpu":
+            trigger = policy.over_threshold(state.gpu, rule.gpu_warn_percent)
+        elif rule.duty_when == "net":
+            trigger = policy.over_threshold(state.conns, rule.net_warn_conns)
+        if trigger:
+            run, period = policy.duty_timing(rule)
+            self.throttler.set_job(state.gid, list(state.assigned), run, period)
+            if not state.throttling:
+                state.throttling = True
+                self._log(
+                    "resource_throttle",
+                    gid=state.gid,
+                    name=state.name,
+                    result="start",
+                    detail=f"超阈值，按 {run}/{period}ms 冻结（实验性）",
+                )
+        elif state.throttling:
+            state.throttled += self.throttler.clear_job(state.gid)
+            state.throttling = False
+            self._log(
+                "resource_throttle",
+                gid=state.gid,
+                name=state.name,
+                result="stop",
+                detail=f"已回到阈值内，解除冻结（累计 {state.throttled:.1f} 秒）",
+            )
+
+    # ---------- 对外状态 ----------
+
+    def snapshot(self) -> dict:
+        rows = []
+        warnings = 0
+        controlled = 0
+        throttled = 0.0
+        for state in sorted(self._states.values(), key=lambda s: s.gid, reverse=True):
+            rule = state.rule
+            if rule is not None:
+                controlled += 1
+            if state.warn:
+                warnings += 1
+            total_throttled = state.throttled + (
+                self.throttler.throttled_seconds(state.gid) if state.throttling else 0.0
+            )
+            throttled += total_throttled
+            rows.append(
+                {
+                    "gid": state.gid,
+                    "kind": state.kind,
+                    "pid": state.root_pid,
+                    "app": state.name,
+                    "exe": state.exe,
+                    "rule_app": rule.app if rule else "",
+                    "cpu": state.cpu,
+                    "mem_mb": state.mem_mb,
+                    "disk_bps": state.disk_bps,
+                    "gpu": state.gpu,
+                    "conns": state.conns,
+                    "members": state.members,
+                    "constraint": policy.describe(rule),
+                    "warn": sorted(state.warn),
+                    "throttling": state.throttling,
+                    "throttled": total_throttled,
+                    "hard": bool(state.job is not None),
+                }
+            )
+        return {
+            "enabled": self.enabled,
+            "admin": self.admin,
+            "gpu_available": self.gpu.available,
+            "gpu_wanted": self._gpu_wanted,
+            "rules": len(self.rules),
+            "rules_enabled": sum(1 for r in self.rules if r.enabled),
+            "controlled": controlled,
+            "warnings": warnings,
+            "throttled": throttled,
+            "rows": rows,
+        }
+
+    def rule_of(self, gid: int) -> ResourceRule | None:
+        state = self._states.get(gid)
+        return state.rule if state else None
+
+    def measure(self, gid: int) -> dict:
+        """单个组的实时读数（界面用）。"""
+        state = self._states.get(gid)
+        if state is None:
+            return {}
+        return {
+            "cpu": state.cpu,
+            "mem_mb": state.mem_mb,
+            "disk_bps": state.disk_bps,
+            "gpu": state.gpu,
+            "conns": state.conns,
+            "members": state.members,
+        }

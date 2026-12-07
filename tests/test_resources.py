@@ -1,0 +1,255 @@
+"""资源管控的纯逻辑单测：规则匹配、单位换算、配置往返。"""
+
+from __future__ import annotations
+
+import json
+import os
+import tempfile
+import time
+import unittest
+
+from chanshiguan import resource_policy as policy
+from chanshiguan.config import Config, ResourceRule, upgrade_config_file
+
+
+def rule(**kwargs) -> ResourceRule:
+    base = dict(app="a.exe")
+    base.update(kwargs)
+    return ResourceRule(**base)
+
+
+class RuleMatchTests(unittest.TestCase):
+    def test_exact_name(self) -> None:
+        rules = [rule(app="hexin.exe", cpu_percent=5)]
+        self.assertIs(policy.match_rule(rules, "hexin.exe"), rules[0])
+
+    def test_case_insensitive(self) -> None:
+        rules = [rule(app="Hexin.EXE")]
+        self.assertIsNotNone(policy.match_rule(rules, "hexin.exe"))
+
+    def test_wildcard(self) -> None:
+        rules = [rule(app="chrom*")]
+        self.assertIsNotNone(policy.match_rule(rules, "chrome.exe"))
+        self.assertIsNone(policy.match_rule(rules, "firefox.exe"))
+
+    def test_first_hit_wins(self) -> None:
+        first = rule(app="chrome.exe", cpu_percent=10)
+        second = rule(app="chrom*", cpu_percent=50)
+        self.assertIs(policy.match_rule([first, second], "chrome.exe"), first)
+        self.assertIs(policy.match_rule([second, first], "chrome.exe"), second)
+
+    def test_disabled_skipped(self) -> None:
+        rules = [rule(app="a.exe", enabled=False), rule(app="a*", cpu_percent=3)]
+        self.assertIs(policy.match_rule(rules, "a.exe"), rules[1])
+
+    def test_empty_app_skipped(self) -> None:
+        self.assertIsNone(policy.match_rule([rule(app="")], "a.exe"))
+
+
+class UnitTests(unittest.TestCase):
+    def test_cpu_clamp(self) -> None:
+        self.assertEqual(policy.clamp_cpu(-5), 0.0)
+        self.assertEqual(policy.clamp_cpu(0), 0.0)
+        self.assertEqual(policy.clamp_cpu(200), 100.0)
+        self.assertEqual(policy.clamp_cpu(5), 5.0)
+
+    def test_cpu_rate(self) -> None:
+        self.assertEqual(policy.cpu_rate(0), 0)
+        self.assertEqual(policy.cpu_rate(5), 500)
+        self.assertEqual(policy.cpu_rate(100), 10000)
+
+    def test_mem_bytes(self) -> None:
+        self.assertEqual(policy.mem_bytes(0), 0)
+        self.assertEqual(policy.mem_bytes(80), 80 * 1024 * 1024)
+        self.assertEqual(policy.mem_bytes(-1), 0)
+
+    def test_limits_disabled(self) -> None:
+        self.assertEqual(policy.limits(rule(cpu_percent=5, enabled=False)), (0, 0))
+        self.assertEqual(policy.limits(None), (0, 0))
+
+    def test_describe(self) -> None:
+        self.assertEqual(policy.describe(None), "仅监测")
+        text = policy.describe(rule(cpu_percent=5, mem_mb=800, background=True))
+        self.assertIn("CPU≤5%", text)
+        self.assertIn("内存≤800MB", text)
+        self.assertIn("后台优先", text)
+
+    def test_duty_timing(self) -> None:
+        run, period = policy.duty_timing(rule(duty_run_ms=120, duty_period_ms=400))
+        self.assertEqual((run, period), (120, 400))
+        run, period = policy.duty_timing(rule(duty_run_ms=9999, duty_period_ms=100))
+        self.assertEqual(period, 100)
+        self.assertLess(run, period)
+
+    def test_needs_gpu_net(self) -> None:
+        self.assertTrue(policy.needs_gpu(rule(gpu_warn_percent=10)))
+        self.assertTrue(policy.needs_gpu(rule(duty_when="gpu", gpu_warn_percent=5)))
+        self.assertFalse(policy.needs_gpu(rule()))
+        self.assertTrue(policy.needs_net(rule(net_warn_conns=80)))
+        self.assertFalse(policy.needs_net(rule(duty_when="gpu")))
+
+    def test_over_threshold(self) -> None:
+        self.assertFalse(policy.over_threshold(10, 0))
+        self.assertFalse(policy.over_threshold(10, 10))
+        self.assertTrue(policy.over_threshold(10.1, 10))
+
+
+class ConfigTests(unittest.TestCase):
+    def test_roundtrip(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "config.json")
+            cfg = Config.default()
+            cfg.resource_rules = [
+                ResourceRule(app="hexin.exe", cpu_percent=5, mem_mb=800, duty_when="gpu")
+            ]
+            cfg.resource_sample_seconds = 2.5
+            cfg.save(path)
+            loaded = Config.load(path)
+            self.assertEqual(len(loaded.resource_rules), 1)
+            self.assertEqual(loaded.resource_rules[0].app, "hexin.exe")
+            self.assertEqual(loaded.resource_rules[0].mem_mb, 800)
+            self.assertEqual(loaded.resource_sample_seconds, 2.5)
+
+    def test_normalize_rules(self) -> None:
+        cfg = Config.default()
+        cfg.resource_rules = [
+            ResourceRule(app="a.exe", cpu_percent=500, mem_mb=-3, duty_when="???")
+        ]
+        cfg.resource_sample_seconds = 0
+        cfg.normalize()
+        self.assertEqual(cfg.resource_rules[0].cpu_percent, 100.0)
+        self.assertEqual(cfg.resource_rules[0].mem_mb, 0)
+        self.assertEqual(cfg.resource_rules[0].duty_when, "off")
+        self.assertEqual(cfg.resource_sample_seconds, 0.5)
+
+    def test_upgrade_adds_fields(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "config.json")
+            with open(path, "w", encoding="utf-8") as fp:
+                json.dump({"scan_interval_ms": 900, "resource_rules": [
+                    {"app": "x.exe", "cpu_percent": 7}
+                ]}, fp)
+            changed, added = upgrade_config_file(path)
+            self.assertTrue(changed)
+            self.assertIn("resource_control_enabled", added)
+            with open(path, encoding="utf-8") as fp:
+                data = json.load(fp)
+            self.assertEqual(data["scan_interval_ms"], 900)
+            self.assertEqual(data["resource_rules"][0]["cpu_percent"], 7)
+
+    def test_no_rule_means_monitor_only(self) -> None:
+        cfg = Config.default()
+        self.assertTrue(cfg.resource_control_enabled)
+        self.assertEqual(policy.match_rule(cfg.resource_rules, "anything.exe"), None)
+        self.assertEqual(policy.describe(None), "仅监测")
+
+
+class ManagerTests(unittest.TestCase):
+    """不碰真实进程，只验证告警去重与"无规则零动作"。"""
+
+    def _manager(self, rules: list[ResourceRule]):
+        from chanshiguan.resources import ResourceManager
+
+        cfg = Config.default()
+        cfg.resource_rules = rules
+        cfg.normalize()
+        logs: list[str] = []
+        manager = ResourceManager(cfg, lambda event, **kw: logs.append(event))
+        self.addCleanup(manager.shutdown)
+        return manager, logs
+
+    def test_warn_dedup_and_clear(self) -> None:
+        from chanshiguan.resources import _State
+
+        manager, logs = self._manager([rule(app="a.exe", cpu_percent=5)])
+        state = _State(gid=1, name="a.exe", root_pid=1, rule=manager.rules[0])
+        manager._check(state, "cpu", 9.0, 5.0, "超限")
+        manager._check(state, "cpu", 9.5, 5.0, "超限")
+        self.assertEqual(logs.count("resource_warn"), 1)
+        manager._check(state, "cpu", 1.0, 5.0, "超限")
+        self.assertNotIn("cpu", state.warn)
+
+    def test_no_rule_zero_action(self) -> None:
+        from types import SimpleNamespace
+
+        manager, logs = self._manager([])
+        group = SimpleNamespace(
+            gid=9,
+            root_name="whatever.exe",
+            root_exe="C:\\x\\whatever.exe",
+            root_pid=1234,
+            members={1234: SimpleNamespace(pid=1234)},
+            status="active",
+        )
+        manager.on_group(group)
+        snapshot = manager.snapshot()
+        self.assertEqual(logs, [])
+        self.assertEqual(snapshot["controlled"], 0)
+        self.assertIsNone(manager._states[9].job)
+
+    def test_solo_process_matched_by_name(self) -> None:
+        """未归组的独立进程按进程名命中规则，也要进管控清单。"""
+        from types import SimpleNamespace
+        from unittest import mock
+
+        class _FakeJob:
+            def __init__(self) -> None:
+                self.assigned: list[int] = []
+                self.closed = False
+
+            def apply(self, cpu_rate: int, mem_total_bytes: int) -> tuple[bool, str]:
+                return True, ""
+
+            def assign(self, pid: int) -> tuple[bool, int]:
+                self.assigned.append(pid)
+                return True, 0
+
+            def close(self) -> None:
+                self.closed = True
+
+        manager, logs = self._manager(
+            [rule(app="SoloApp.exe", cpu_percent=5, background=False)]
+        )
+        own = os.getpid()
+        procs = {
+            own: SimpleNamespace(pid=own, name="SoloApp.exe", exe=r"E:\Some\SoloApp.exe", ppid=1),
+            4: SimpleNamespace(pid=4, name="System", exe="", ppid=0),
+        }
+        with mock.patch("chanshiguan.resources.JobControl", _FakeJob):
+            manager.tick({}, procs, now=time.time())
+        solo = manager._states.get(-own)
+        self.assertIsNotNone(solo)
+        self.assertEqual(solo.kind, "proc")
+        self.assertIsNotNone(solo.rule)
+        self.assertEqual(solo.assigned, {own})
+        self.assertEqual(manager.snapshot()["controlled"], 1)
+        self.assertIn("resource_applied", logs)
+        # 系统进程不进清单
+        self.assertNotIn(-4, manager._states)
+
+        # 进程退出后状态与限制一起释放
+        manager.tick({}, {}, now=time.time() + 1)
+        self.assertNotIn(-own, manager._states)
+
+    def test_group_member_not_double_counted(self) -> None:
+        """组内进程归组管，不会再单独建一条进程级管控。"""
+        from types import SimpleNamespace
+
+        manager, _logs = self._manager([rule(app="Grp.exe")])
+        own = os.getpid()
+        group = SimpleNamespace(
+            gid=3,
+            root_name="Grp.exe",
+            root_exe=r"E:\G\Grp.exe",
+            root_pid=own,
+            members={own: SimpleNamespace(pid=own)},
+            status="active",
+        )
+        procs = {own: SimpleNamespace(pid=own, name="Grp.exe", exe=r"E:\G\Grp.exe", ppid=1)}
+        manager.tick({3: group}, procs, now=time.time())
+        self.assertIn(3, manager._states)
+        self.assertNotIn(-own, manager._states)
+
+
+if __name__ == "__main__":
+    unittest.main()
