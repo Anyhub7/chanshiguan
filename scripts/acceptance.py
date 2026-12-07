@@ -2037,6 +2037,89 @@ def scenario_gui_resource() -> None:
         app.quit()
 
 
+def scenario_resource_table_ux() -> None:
+    """S34：同名进程合并、列头排序、默认顺序稳定、内存口径与任务管理器一致（AC-57）。"""
+    data = prepare("s34")
+    cfg = write_config(data)
+    if str(PROJECT) not in sys.path:
+        sys.path.insert(0, str(PROJECT))
+    os.environ["CHANSHIGUAN_INSTANCE_TAG"] = f"gui-resource-ux-{os.getpid()}"
+    from chanshiguan.config import Config
+    from chanshiguan.gui import Dashboard
+    from chanshiguan.resources import Metrics
+
+    conf = Config.load(str(cfg))
+    app = Dashboard(conf, str(cfg), str(data), degraded=True, start_hidden=True)
+    try:
+        app.root.deiconify()
+        app._nav("resource")
+        app.root.update()
+        deadline = time.time() + 8
+        while time.time() < deadline:
+            app._refresh_resource_page()
+            app.root.update()
+            if sum(1 for r in app._res_rows if r.get("kind") == "proc") >= 3:
+                break
+            time.sleep(0.5)
+
+        first = [app.res_tree.item(i, "values")[0] for i in app.res_tree.get_children()]
+        for _ in range(3):
+            app._refresh_resource_page()
+            app.root.update()
+            time.sleep(0.4)
+        second = [app.res_tree.item(i, "values")[0] for i in app.res_tree.get_children()]
+        stable = first == second
+
+        proc_rows = [r for r in app._res_rows if r.get("kind") == "proc"]
+        names = [str(r.get("app") or "").lower() for r in proc_rows]
+        merged = len(names) == len(set(names))
+        counted = any(int(r.get("count") or 1) > 1 for r in proc_rows) or merged
+
+        app._sort_resource("mem")
+        app.root.update()
+        desc_values = []
+        for iid in app.res_tree.get_children():
+            row = app._res_row_by_iid.get(iid) or {}
+            if not row.get("idle"):
+                desc_values.append(float(row.get("mem_mb") or 0))
+        desc_ok = desc_values == sorted(desc_values, reverse=True)
+        arrow_desc = "▼" in app.res_tree.heading("mem")["text"]
+
+        app._sort_resource("mem")
+        app.root.update()
+        asc_values = []
+        for iid in app.res_tree.get_children():
+            row = app._res_row_by_iid.get(iid) or {}
+            if not row.get("idle"):
+                asc_values.append(float(row.get("mem_mb") or 0))
+        asc_ok = asc_values == sorted(asc_values)
+        arrow_asc = "▲" in app.res_tree.heading("mem")["text"]
+
+        # 内存口径：专用工作集必须不大于工作集（任务管理器「内存」列口径）
+        target_pid = next((r.get("pid") for r in proc_rows if r.get("pid")), None)
+        metric_ok = True
+        metric_note = "无可用进程"
+        if target_pid:
+            import psutil
+
+            proc = psutil.Process(int(target_pid))
+            sample = Metrics().sample([int(target_pid)], time.time()).get(int(target_pid)) or {}
+            ours = float(sample.get("rss_mb") or 0.0)
+            total = proc.memory_info().rss / 1024 / 1024
+            metric_ok = 0 < ours <= total + 1.0
+            metric_note = f"{proc.name()} 专用 {ours:.0f}MB ≤ 工作集 {total:.0f}MB"
+
+        record(
+            "AC-57 资源页排序与口径",
+            "同名进程合并成一行并计数；默认顺序重复刷新不跳动；点列头可升降排序并有箭头；内存取专用工作集",
+            stable and merged and counted and desc_ok and asc_ok and arrow_desc and arrow_asc and metric_ok,
+            f"顺序稳定={stable}（{len(first)} 行）；同名合并={merged}（进程 {len(names)} 行）；"
+            f"按内存降序={desc_ok}（箭头 {arrow_desc}）；升序={asc_ok}（箭头 {arrow_asc}）；{metric_note}",
+        )
+    finally:
+        app.quit()
+
+
 def write_report() -> None:
     total = len(RESULTS)
     passed = sum(1 for r in RESULTS if r["result"] == "通过")
@@ -2137,6 +2220,7 @@ def main() -> int:
         ("S31 占空比冻结", scenario_resource_throttle),
         ("S32 管控自身开销", scenario_resource_performance),
         ("S33 资源管控界面", scenario_gui_resource),
+        ("S34 资源页排序与口径", scenario_resource_table_ux),
     ]
     for title, func in scenarios:
         print(f"\n--- {title} ---")

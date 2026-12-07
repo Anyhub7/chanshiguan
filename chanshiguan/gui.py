@@ -789,8 +789,16 @@ class Dashboard:
         }
         widths = {"target": 176, "pid": 58, "cpu": 56, "mem": 74, "disk": 74, "gpu": 48, "constraint": 200}
         anchors = {"target": "w", "pid": "e", "cpu": "e", "mem": "e", "disk": "e", "gpu": "e", "constraint": "w"}
+        sortable = {"target", "pid", "cpu", "mem", "disk", "gpu"}
+        self._res_sort: tuple[str, bool] = ("name", False)
+        self._res_headings = headings
         for key in columns:
-            self.res_tree.heading(key, text=headings[key], anchor=anchors[key])
+            self.res_tree.heading(
+                key,
+                text=headings[key],
+                anchor=anchors[key],
+                command=(lambda k=key: self._sort_resource(k)) if key in sortable else "",
+            )
             self.res_tree.column(
                 key, width=widths[key], anchor=anchors[key], stretch=key == "constraint"
             )
@@ -999,15 +1007,59 @@ class Dashboard:
                 }
             )
 
-        # 排序：应用组在前（按占用内存降序），未归组进程在后（按 CPU 降序），未命中的规则垫底
-        def sort_key(row: dict[str, Any]) -> tuple:
-            if row.get("idle"):
-                return (3, 0.0)
-            if row.get("kind") == "group":
-                return (0, -(row.get("mem_mb") or 0.0))
-            return (1, -(row.get("cpu") or 0.0))
+        # 同名独立进程合并成一行：同一个软件被拆成好几条会跟任务管理器对不上
+        merged: dict[str, dict[str, Any]] = {}
+        combined: list[dict[str, Any]] = []
+        for row in rows:
+            if row.get("kind") != "proc":
+                combined.append(row)
+                continue
+            key = str(row.get("app") or "").lower()
+            bucket = merged.get(key)
+            if bucket is None:
+                bucket = dict(row)
+                bucket["count"] = 1
+                bucket["pids"] = [row.get("pid")]
+                bucket["warn"] = list(row.get("warn") or [])
+                merged[key] = bucket
+                combined.append(bucket)
+                continue
+            bucket["count"] = int(bucket.get("count") or 1) + 1
+            bucket["pids"].append(row.get("pid"))
+            for field in ("cpu", "mem_mb", "disk_bps"):
+                bucket[field] = (bucket.get(field) or 0.0) + (row.get(field) or 0.0)
+            bucket["cpu"] = min(100.0, bucket["cpu"])
+            for item in row.get("warn") or []:
+                if item not in bucket["warn"]:
+                    bucket["warn"].append(item)
+            bucket["throttling"] = bool(bucket.get("throttling")) or bool(row.get("throttling"))
+        rows = combined
 
-        rows.sort(key=sort_key)
+        # 排序：默认按名称升序（顺序稳定，不会每秒乱跳）；点列头可按 PID/CPU/内存/磁盘/GPU 排序
+        field, reverse = getattr(self, "_res_sort", ("name", False))
+
+        def sort_key(row: dict[str, Any]) -> tuple:
+            idle = bool(row.get("idle"))
+            kind_rank = 0 if row.get("kind") == "group" else 1
+            if field == "name":
+                value: Any = str(row.get("app") or "").lower()
+                return (idle, kind_rank, value)
+            elif field == "pid":
+                value = row.get("pid") or 0
+            elif field == "gpu":
+                value = row.get("gpu") or 0.0
+            elif field == "disk":
+                value = row.get("disk_bps") or 0.0
+            elif field == "mem":
+                value = row.get("mem_mb") or 0.0
+            else:
+                value = row.get("cpu") or 0.0
+            return (idle, value)
+
+        rows.sort(key=sort_key, reverse=reverse)
+        # 未在运行的规则始终垫底，不参与用户排序的视觉干扰
+        rows.sort(key=lambda r: bool(r.get("idle")))
+        self._update_res_headings()
 
         keyword = self.res_filter_var.get().strip().lower() if hasattr(self, "res_filter_var") else ""
         only_controlled = bool(getattr(self, "res_only_controlled", None) and self.res_only_controlled.get())
@@ -1021,6 +1073,21 @@ class Dashboard:
             shown.append(row)
 
         selected = getattr(self, "_res_selected_app", "")
+        # CPU/磁盘按指数平滑显示，避免每秒上下抖动看不清真实趋势（内存不做平滑，要绝对值）
+        smooth = getattr(self, "_res_smooth", None)
+        if smooth is None:
+            smooth = self._res_smooth = {}
+        for row in shown:
+            tag = f"{row.get('kind')}:{row.get('app')}"
+            prev = smooth.get(tag)
+            cur_cpu = float(row.get("cpu") or 0.0)
+            cur_disk = float(row.get("disk_bps") or 0.0)
+            if prev is None or row.get("idle"):
+                smooth[tag] = (cur_cpu, cur_disk)
+                continue
+            row["cpu"] = prev[0] * 0.5 + cur_cpu * 0.5
+            row["disk_bps"] = prev[1] * 0.5 + cur_disk * 0.5
+            smooth[tag] = (row["cpu"], row["disk_bps"])
         keys = [f"{row.get('kind')}:{row.get('gid')}:{row.get('app')}" for row in shown]
         old_keys = getattr(self, "_res_keys", None)
         rebuild = old_keys != keys
@@ -1042,15 +1109,20 @@ class Dashboard:
             else:
                 tags = ()
             kind = row.get("kind")
+            count = int(row.get("count") or 1)
             if kind == "group":
                 label = f"▣ {row.get('app') or ''}  ({row.get('members') or 0})"
             elif kind == "rule":
                 label = f"· {row.get('app') or ''}（未在运行）"
             else:
-                label = f"   {row.get('app') or ''}"
+                label = f"   {row.get('app') or ''}" + (f"  ×{count}" if count > 1 else "")
+            if kind == "proc" and count > 1:
+                pid_text = f"{count} 个"
+            else:
+                pid_text = str(row.get("pid") or "")
             values = (
                 label,
-                row.get("pid") if row.get("pid") else "",
+                pid_text,
                 fmt_cpu(row.get("cpu")) if not row.get("idle") else "—",
                 fmt_mem(row.get("mem_mb")) if not row.get("idle") else "—",
                 fmt_disk(row.get("disk_bps")) if not row.get("idle") else "—",
@@ -1066,9 +1138,11 @@ class Dashboard:
                 self._res_row_by_iid[iid] = row
         self._res_keys = keys
         self._res_rows = shown
+        proc_total = sum(int(r.get("count") or 1) for r in rows if r.get("kind") == "proc")
+        proc_rows = sum(1 for r in rows if r.get("kind") == "proc")
         self.res_count_label.configure(
-            text=f"显示 {len(shown)} / 共 {len(rows)} 项（组 {sum(1 for r in rows if r.get('kind') == 'group' and not r.get('idle'))}"
-            f"、进程 {sum(1 for r in rows if r.get('kind') == 'proc')}）"
+            text=f"显示 {len(shown)} / 共 {len(rows)} 行 · 进程 {proc_total} 个（合并为 {proc_rows} 行）"
+            f" · 组 {sum(1 for r in rows if r.get('kind') == 'group' and not r.get('idle'))} 个 · 点列头可排序"
         )
         if selected:
             for iid in self.res_tree.get_children():
@@ -1106,6 +1180,31 @@ class Dashboard:
         self.res_kpi["throttled"][1].configure(
             text="冻结累计时长" if throttled else "未开启冻结"
         )
+
+    def _sort_resource(self, key: str) -> None:
+        """点列头排序：同一列再点一次反序；默认按名称升序，顺序稳定不跳。"""
+        current_key, reverse = self._res_sort
+        field = {"target": "name", "pid": "pid", "cpu": "cpu", "mem": "mem", "disk": "disk", "gpu": "gpu"}.get(key, key)
+        if current_key == field:
+            reverse = not reverse
+        else:
+            reverse = field not in ("name",)
+        self._res_sort = (field, reverse)
+        self._update_res_headings()
+        self._refresh_resource_page()
+
+    def _update_res_headings(self) -> None:
+        if not hasattr(self, "res_tree") or not hasattr(self, "_res_headings"):
+            return
+        field = self._res_sort[0] if self._res_sort else "name"
+        arrow = {"name": "target", "pid": "pid", "cpu": "cpu", "mem": "mem", "disk": "disk", "gpu": "gpu"}
+        active = arrow.get(field, "")
+        reverse = self._res_sort[1] if self._res_sort else False
+        for key, text in self._res_headings.items():
+            mark = ""
+            if key == active:
+                mark = " ▼" if reverse else " ▲"
+            self.res_tree.heading(key, text=text + mark)
 
     def _on_res_select(self, _event: Any = None) -> None:
         selection = self.res_tree.selection()

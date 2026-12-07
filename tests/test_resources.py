@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import sys
 import tempfile
 import time
 import unittest
@@ -249,6 +250,27 @@ class ManagerTests(unittest.TestCase):
         manager.tick({3: group}, procs, now=time.time())
         self.assertIn(3, manager._states)
         self.assertNotIn(-own, manager._states)
+
+
+class MetricsTests(unittest.TestCase):
+    """内存口径：必须取专用工作集，否则比任务管理器大出一截（看起来像读数错）。"""
+
+    def test_sample_private_not_greater_than_working_set(self) -> None:
+        if sys.platform != "win32":  # pragma: no cover - 仅 Windows 有该口径
+            self.skipTest("仅 Windows")
+        import time
+
+        import psutil
+
+        from chanshiguan.resources import Metrics
+
+        pid = os.getpid()
+        sample = Metrics().sample([pid], time.time()).get(pid)
+        self.assertIsNotNone(sample)
+        ours = float(sample["rss_mb"])
+        total = psutil.Process(pid).memory_info().rss / 1024 / 1024
+        self.assertGreater(ours, 0.0)
+        self.assertLessEqual(ours, total + 1.0)
 
 
 if __name__ == "__main__":

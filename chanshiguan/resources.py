@@ -339,6 +339,8 @@ def _resume(handle) -> None:
 
 
 class _PROCESS_MEMORY_COUNTERS(ctypes.Structure):
+    """PROCESS_MEMORY_COUNTERS_EX2：多带一个专用工作集字段，与任务管理器口径一致。"""
+
     _fields_ = [
         ("cb", wintypes.DWORD),
         ("PageFaultCount", wintypes.DWORD),
@@ -350,6 +352,9 @@ class _PROCESS_MEMORY_COUNTERS(ctypes.Structure):
         ("QuotaNonPagedPoolUsage", ctypes.c_size_t),
         ("PagefileUsage", ctypes.c_size_t),
         ("PeakPagefileUsage", ctypes.c_size_t),
+        ("PrivateUsage", ctypes.c_size_t),
+        ("PrivateWorkingSetSize", ctypes.c_size_t),
+        ("SharedCommitUsage", ctypes.c_size_t),
     ]
 
 
@@ -414,7 +419,10 @@ def _native_proc_stats(pid: int) -> tuple[float, float, int, int] | None:
         io = _IO_COUNTERS()
         if not _kernel32.GetProcessIoCounters(handle, ctypes.byref(io)):
             io.ReadTransferCount = io.WriteTransferCount = 0
-        return cpu, float(memory.WorkingSetSize), int(io.ReadTransferCount), int(io.WriteTransferCount)
+        # 用专用工作集（PrivateWorkingSetSize），任务管理器「内存」列就是这个口径；
+        # 工作集含共享内存会明显偏大（如 Telegram 771MB vs 646MB），看起来像读数不一致。
+        mem = float(memory.PrivateWorkingSetSize or memory.WorkingSetSize)
+        return cpu, mem, int(io.ReadTransferCount), int(io.WriteTransferCount)
     finally:
         _kernel32.CloseHandle(handle)
 
