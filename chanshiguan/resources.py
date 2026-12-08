@@ -142,6 +142,12 @@ if _kernel32 is not None:  # pragma: no cover - 原型声明，避免 HANDLE 被
     _kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
     _kernel32.SetPriorityClass.restype = wintypes.BOOL
     _kernel32.SetPriorityClass.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+    _kernel32.SetProcessWorkingSetSize.restype = wintypes.BOOL
+    _kernel32.SetProcessWorkingSetSize.argtypes = [
+        wintypes.HANDLE,
+        ctypes.c_size_t,
+        ctypes.c_size_t,
+    ]
     _kernel32.SetProcessInformation.restype = wintypes.BOOL
     _kernel32.SetProcessInformation.argtypes = [
         wintypes.HANDLE,
@@ -294,6 +300,29 @@ def clear_background(pid: int) -> None:
         )
     except Exception:  # pragma: no cover
         pass
+    finally:
+        _kernel32.CloseHandle(handle)
+
+
+def trim_working_set(pid: int) -> bool:
+    """回收工作集：把闲置页换出到页文件，任务管理器里的"内存"会立刻下降。
+
+    Job 的内存硬限只能挡住"继续增长"，没法让已经占上去的内存自己变小；
+    真正让读数掉下来的是这一步。频繁调用会引发缺页重读，所以由调用方限频。
+    """
+    if _kernel32 is None:
+        return False
+    handle = _kernel32.OpenProcess(
+        PROCESS_QUERY_LIMITED | PROCESS_SET_QUOTA, False, int(pid)
+    )
+    if not handle:
+        return False
+    try:
+        return bool(
+            _kernel32.SetProcessWorkingSetSize(
+                handle, ctypes.c_size_t(-1), ctypes.c_size_t(-1)
+            )
+        )
     finally:
         _kernel32.CloseHandle(handle)
 
@@ -752,8 +781,13 @@ class _State:
     gid: int
     name: str
     root_pid: int
-    kind: str = "group"  # group＝应用组；proc＝未归组的单个进程
+    kind: str = "group"  # group＝应用组；proc＝未归组的单个进程；cluster＝组内同名子簇
     exe: str = ""
+    group_name: str = ""
+    targets: list[int] = field(default_factory=list)
+    trim_at: float = 0.0
+    trim_gap: float = 0.0
+    trimmed: int = 0
     rule: ResourceRule | None = None
     job: JobControl | None = None
     cpu_rate: int = 0
@@ -777,6 +811,9 @@ class ResourceManager:
 
     WARN_COOLDOWN = 60.0
     MAX_MEMBERS = 600
+    TRIM_MIN_GAP = 4.0
+    TRIM_MAX_GAP = 60.0
+    MAX_CLUSTERS = 200
 
     def __init__(self, cfg: Config, log) -> None:
         self.cfg = cfg
@@ -795,6 +832,8 @@ class ResourceManager:
         self._warn_at: dict[tuple[int, str], float] = {}
         self._denied: set[tuple[int, str]] = set()
         self._gpu_wanted = False
+        self._cluster_gids: dict[tuple[int, str], int] = {}
+        self._cluster_seq = -1000
 
     # ---------- 生命周期 ----------
 
@@ -956,6 +995,77 @@ class ResourceManager:
                 self._states.pop(key, None)
                 self._release_state(state)
 
+    def _sync_clusters(self, active: list, procs: dict) -> None:
+        """应用组内部再按进程名分簇：微信的 WeChatAppEx、Electron 的多个 renderer 都能单列。
+
+        任务管理器就是按这种"应用内子进程组"的粒度列的。按整组成立规则粒度太粗，
+        用户想单独给 WeChatAppEx 设上限时无从下手，所以补这一层。
+        只有组内同名进程≥2 时才单列，单进程就近算在主进程那行，避免列表膨胀。
+        """
+        if procs is None:
+            return
+        live: set[int] = set()
+        for group in active:
+            root = str(getattr(group, "root_name", "") or "").lower()
+            if not root:
+                continue
+            buckets: dict[str, list[int]] = {}
+            for pid in group.members:
+                info = procs.get(pid)
+                if info is None or not self._controllable(info):
+                    continue
+                name = str(getattr(info, "name", "") or "").lower()
+                if not name or name == root:
+                    continue
+                buckets.setdefault(name, []).append(pid)
+            for name, pids in buckets.items():
+                if len(pids) < 2 or len(live) >= self.MAX_CLUSTERS:
+                    continue
+                key = (group.gid, name)
+                gid = self._cluster_gids.get(key)
+                if gid is None:
+                    self._cluster_seq -= 1
+                    gid = self._cluster_seq
+                    self._cluster_gids[key] = gid
+                live.add(gid)
+                state = self._states.get(gid)
+                if state is None:
+                    info = procs.get(pids[0])
+                    state = _State(
+                        gid=gid,
+                        name=str(getattr(info, "name", pids[0])),
+                        root_pid=min(pids),
+                        kind="cluster",
+                        exe=str(getattr(info, "exe", "") or ""),
+                        group_name=str(getattr(group, "root_name", "") or ""),
+                        targets=sorted(pids),
+                    )
+                    self._states[gid] = state
+                    rule = policy.match_rule(self.rules, state.name, state.exe)
+                    state.rule = rule
+                    if rule is not None:
+                        if policy.needs_gpu(rule):
+                            self._gpu_wanted = True
+                            self.gpu.ensure_started()
+                        self._apply_limits(state)
+                state.targets = sorted(pids)
+                state.group_name = str(getattr(group, "root_name", "") or "")
+                if state.rule is not None:
+                    for pid in state.targets:
+                        if len(state.assigned) < self.MAX_MEMBERS:
+                            self._assign(state, pid)
+                    if state.rule.background:
+                        for pid in state.targets:
+                            self._soft(state, pid)
+        for gid, state in list(self._states.items()):
+            if state.kind != "cluster" or gid in live:
+                continue
+            self._states.pop(gid, None)
+            self._release_state(state)
+            for key, value in list(self._cluster_gids.items()):
+                if value == gid:
+                    self._cluster_gids.pop(key, None)
+
     def _controllable(self, info) -> bool:
         pid = getattr(info, "pid", 0)
         if pid <= 4:
@@ -991,7 +1101,8 @@ class ResourceManager:
             self._deny(state, "apply", f"设置上限失败（{err}）")
             return
         state.job = job
-        self._assign(state, state.root_pid)
+        for pid in (state.targets or [state.root_pid]):
+            self._assign(state, pid)
         self._log(
             "resource_applied",
             gid=state.gid,
@@ -1049,8 +1160,9 @@ class ResourceManager:
             if group.gid not in self._states:
                 self.on_group(group)
         self._sync_processes(active, procs or {})
+        self._sync_clusters(active, procs or {})
         states = [self._states[g.gid] for g in active if g.gid in self._states]
-        states += [s for s in self._states.values() if s.kind == "proc"]
+        states += [s for s in self._states.values() if s.kind in ("proc", "cluster")]
 
         if now >= self._next_sample:
             self._next_sample = now + self.cfg.resource_sample_seconds
@@ -1077,6 +1189,13 @@ class ResourceManager:
             if len(mapping) >= self.MAX_MEMBERS:
                 break
             mapping.append((state.gid, state.root_pid))
+        for state in self._states.values():
+            if state.kind != "cluster":
+                continue
+            for pid in state.targets:
+                if len(mapping) >= self.MAX_MEMBERS * 2:
+                    break
+                mapping.append((state.gid, pid))
         data = self.metrics.sample([pid for _gid, pid in mapping], now)
         totals: dict[int, dict[str, float]] = {}
         for gid, pid in mapping:
@@ -1121,13 +1240,52 @@ class ResourceManager:
             return
         self._check(state, "cpu", state.cpu, rule.cpu_percent,
                     f"CPU 用到 {state.cpu:.1f}%，超过 {rule.cpu_percent:g}% 上限")
-        self._check(state, "mem", state.mem_mb, rule.mem_mb,
-                    f"内存用到 {state.mem_mb:.0f}MB，超过 {rule.mem_mb}MB 上限")
+        self._enforce_memory(state, rule)
         self._check(state, "gpu", state.gpu, rule.gpu_warn_percent,
                     f"显卡占用 {state.gpu:.0f}%，超过 {rule.gpu_warn_percent:g}% 告警线")
         self._check(state, "net", state.conns, rule.net_warn_conns,
                     f"连接数 {state.conns}，超过 {rule.net_warn_conns} 告警线")
         self._update_duty(state)
+
+    def _enforce_memory(self, state: _State, rule) -> None:
+        """内存超上限就回收工作集，让"内存"列真正掉下来。
+
+        Job 的硬限只能挡住继续增长，而且 Chromium 一类自带作业的进程根本加不进
+        我们的 Job（会返回 5）；所以超限后统一走"回收闲置页"，这一步对任何进程都有效。
+        回收会让被换出的页在下次访问时重新读盘，因此按 4→8→…→60 秒退避，不每秒折腾。
+        """
+        if not rule.mem_mb:
+            return
+        if state.mem_mb <= rule.mem_mb:
+            state.trim_gap = 0.0
+            state.warn.discard("mem")
+            return
+        state.warn.add("mem")
+        now = time.time()
+        if now < state.trim_at:
+            return
+        trimmed = 0
+        for pid in (state.targets or [state.root_pid])[:64]:
+            if trim_working_set(pid):
+                trimmed += 1
+        gap = state.trim_gap or self.TRIM_MIN_GAP
+        state.trim_gap = min(self.TRIM_MAX_GAP, gap * 2)
+        state.trim_at = now + gap
+        state.trimmed += 1
+        token = (state.gid, "mem")
+        if now - self._warn_at.get(token, 0.0) < self.WARN_COOLDOWN:
+            return
+        self._warn_at[token] = now
+        self._log(
+            "resource_trim",
+            gid=state.gid,
+            name=state.name,
+            result="trim",
+            detail=(
+                f"内存 {state.mem_mb:.0f}MB 超过 {rule.mem_mb}MB 上限，"
+                f"已回收 {trimmed} 个进程的工作集（{gap:g} 秒后再看是否需要再回收）"
+            ),
+        )
 
     def _check(self, state: _State, key: str, value: float, threshold: float, text: str) -> None:
         if threshold <= 0:
@@ -1210,6 +1368,9 @@ class ResourceManager:
                     "pid": state.root_pid,
                     "app": state.name,
                     "exe": state.exe,
+                    "group_name": state.group_name,
+                    "targets": len(state.targets),
+                    "trimmed": state.trimmed,
                     "rule_app": rule.app if rule else "",
                     "cpu": state.cpu,
                     "mem_mb": state.mem_mb,

@@ -8,6 +8,7 @@ import sys
 import tempfile
 import time
 import unittest
+from unittest import mock
 
 from chanshiguan import resource_policy as policy
 from chanshiguan.config import Config, ResourceRule, upgrade_config_file
@@ -339,6 +340,68 @@ class ManagerTests(unittest.TestCase):
         manager.tick({3: group}, procs, now=time.time())
         self.assertIn(3, manager._states)
         self.assertNotIn(-own, manager._states)
+
+
+    def test_cluster_split_inside_group(self) -> None:
+        """组内同名子进程要单独成簇，否则 WeChatAppEx 这种吃内存的子组无法单独设限。"""
+        from types import SimpleNamespace
+
+        manager, _logs = self._manager([])
+        own = os.getpid()
+        group = SimpleNamespace(
+            gid=3,
+            root_name="Weixin.exe",
+            root_exe=r"D:\Weixin.exe",
+            root_pid=own,
+            members={own, 2001, 2002},
+            status="active",
+        )
+        procs = {
+            own: SimpleNamespace(pid=own, name="Weixin.exe", exe=r"D:\Weixin.exe", ppid=1),
+            2001: SimpleNamespace(pid=2001, name="WeChatAppEx.exe", exe=r"E:\x\WeChatAppEx.exe", ppid=own),
+            2002: SimpleNamespace(pid=2002, name="WeChatAppEx.exe", exe=r"E:\x\WeChatAppEx.exe", ppid=own),
+        }
+        manager.tick({3: group}, procs, now=time.time())
+        clusters = [s for s in manager._states.values() if s.kind == "cluster"]
+        self.assertEqual(len(clusters), 1)
+        self.assertEqual(clusters[0].name, "WeChatAppEx.exe")
+        self.assertEqual(clusters[0].targets, [2001, 2002])
+        kinds = {row["kind"] for row in manager.snapshot()["rows"]}
+        self.assertIn("cluster", kinds)
+        # 单个同名子进程不值得单列，避免列表膨胀
+        procs.pop(2002)
+        manager.tick({3: group}, procs, now=time.time())
+        clusters = [s for s in manager._states.values() if s.kind == "cluster"]
+        self.assertEqual(clusters, [])
+
+    def test_memory_over_limit_trims_with_backoff(self) -> None:
+        """内存超上限要真的回收工作集（这是唯一能让读数掉下来的手段），且退避不狂刷。"""
+        from chanshiguan.resources import _State
+
+        manager, logs = self._manager([rule(app="a.exe", mem_mb=10)])
+        state = _State(gid=1, name="a.exe", root_pid=os.getpid(), targets=[os.getpid()])
+        state.mem_mb = 200.0
+        calls: list[int] = []
+        with mock.patch("chanshiguan.resources.trim_working_set", lambda pid: calls.append(pid) or True):
+            manager._enforce_memory(state, manager.rules[0])
+            first_gap = state.trim_gap
+            manager._enforce_memory(state, manager.rules[0])  # 冷却期内不应再回收
+        self.assertEqual(len(calls), 1)
+        self.assertIn("mem", state.warn)
+        self.assertGreater(first_gap, 0)
+        self.assertIn("resource_trim", logs)
+        # 回到阈值内后清掉告警，退避归零
+        state.mem_mb = 5.0
+        manager._enforce_memory(state, manager.rules[0])
+        self.assertNotIn("mem", state.warn)
+        self.assertEqual(state.trim_gap, 0.0)
+
+    def test_trim_working_set_works_on_self(self) -> None:
+        if sys.platform != "win32":  # pragma: no cover - 仅 Windows 有该 API
+            self.skipTest("仅 Windows")
+        from chanshiguan.resources import trim_working_set
+
+        self.assertTrue(trim_working_set(os.getpid()))
 
 
 class MetricsTests(unittest.TestCase):

@@ -262,6 +262,36 @@ class Dashboard:
             borderwidth=0,
             arrowcolor=MUTED,
         )
+        # 细身滚动条：去掉上下箭头、深色槽与滑块，跟卡片融为一体；按需出现，不常驻
+        style.layout(
+            "Slim.Vertical.TScrollbar",
+            [
+                (
+                    "Vertical.Scrollbar.trough",
+                    {
+                        "sticky": "ns",
+                        "children": [
+                            ("Vertical.Scrollbar.thumb", {"expand": "1", "sticky": "nswe"})
+                        ],
+                    },
+                )
+            ],
+        )
+        style.configure(
+            "Slim.Vertical.TScrollbar",
+            troughcolor=BG,
+            background="#3b434f",
+            bordercolor=BG,
+            lightcolor="#3b434f",
+            darkcolor="#3b434f",
+            borderwidth=0,
+            relief="flat",
+            gripcount=0,
+        )
+        style.map(
+            "Slim.Vertical.TScrollbar",
+            background=[("active", "#5b6473"), ("pressed", "#6c7889")],
+        )
 
     def _card(self, parent: tk.Widget, **kwargs: Any) -> tk.Frame:
         frame = tk.Frame(
@@ -288,13 +318,13 @@ class Dashboard:
         self.content.pack(side="left", fill="both", expand=True, padx=(16, 0))
 
         self.pages: dict[str, tk.Frame] = {}
-        for key in ("log", "groups", "resource", "config", "about"):
+        # 进程视图已并入资源管控：一张表同时看读数、归属和上限，少一个页面少一次刷新
+        for key in ("log", "resource", "config", "about"):
             frame = tk.Frame(self.content, bg=BG)
             frame.place(relx=0, rely=0, relwidth=1, relheight=1)
             self.pages[key] = frame
 
         self._build_log_page(self.pages["log"])
-        self._build_groups_page(self.pages["groups"])
         self._build_resource_page(self.pages["resource"])
         self._build_config_page(self.pages["config"])
         self._build_about_page(self.pages["about"])
@@ -383,8 +413,7 @@ class Dashboard:
         self.nav_buttons: dict[str, tk.Button] = {}
         for key, label in (
             ("log", "工作日志"),
-            ("groups", "进程视图"),
-            ("resource", "资源管控"),
+            ("resource", "进程与资源"),
             ("config", "功能配置"),
             ("about", "关于"),
         ):
@@ -399,6 +428,8 @@ class Dashboard:
                 activeforeground=TEXT,
                 relief="flat",
                 bd=0,
+                highlightthickness=0,
+                takefocus=0,
                 padx=12,
                 pady=9,
                 cursor="hand2",
@@ -646,23 +677,25 @@ class Dashboard:
         if self.engine is None:
             return
         state = self.engine.snapshot_state()
-        self.tree.delete(*self.tree.get_children())
-        for group in state:
-            self.tree.insert(
-                "",
-                "end",
-                values=(
-                    group["root_name"],
-                    group["root_pid"],
-                    len(group["members"]),
-                    STATUS_TEXT.get(group["status"], group["status"]),
-                    group["created"],
-                ),
-            )
-        if state:
-            self.empty_hint.place_forget()
-        else:
-            self.empty_hint.place(relx=0.5, rely=0.45, anchor="center")
+        # 进程视图已并入资源管控页：没有旧列表时只更新左侧统计，不再维护多余的表格
+        if hasattr(self, "tree"):
+            self.tree.delete(*self.tree.get_children())
+            for group in state:
+                self.tree.insert(
+                    "",
+                    "end",
+                    values=(
+                        group["root_name"],
+                        group["root_pid"],
+                        len(group["members"]),
+                        STATUS_TEXT.get(group["status"], group["status"]),
+                        group["created"],
+                    ),
+                )
+            if state:
+                self.empty_hint.place_forget()
+            else:
+                self.empty_hint.place(relx=0.5, rely=0.45, anchor="center")
 
         members = sum(len(g["members"]) for g in state)
         self.stat_apps.configure(text=f"{self.engine.active_group_count()} 个应用")
@@ -673,10 +706,11 @@ class Dashboard:
     def _build_resource_page(self, page: tk.Frame) -> None:
         # 整页放进竖向滚动容器：窗口再矮也能滚到编辑器，且绝不出现横向滚动条
         canvas = tk.Canvas(page, bg=BG, highlightthickness=0, bd=0)
-        vbar = ttk.Scrollbar(page, orient="vertical", command=canvas.yview, style="Vertical.TScrollbar")
+        vbar = self._thin_vbar(page, canvas.yview)
         canvas.configure(yscrollcommand=vbar.set)
         canvas.pack(side="left", fill="both", expand=True)
-        vbar.pack(side="right", fill="y")
+        # 滚动条不常驻：内容装得下就完全不占宽度，需要时才自动出现
+        self.res_page_vbar = vbar
         body = tk.Frame(canvas, bg=BG)
         window = canvas.create_window((0, 0), window=body, anchor="nw")
         self.res_canvas = canvas
@@ -684,10 +718,12 @@ class Dashboard:
 
         def _sync_region(_event: Any = None) -> None:
             canvas.configure(scrollregion=canvas.bbox("all"))
+            self._toggle_res_page_vbar()
 
         def _sync_width(event: Any) -> None:
             canvas.itemconfigure(window, width=event.width)
             self._layout_resource_body()
+            self._toggle_res_page_vbar()
 
         body.bind("<Configure>", _sync_region)
         canvas.bind("<Configure>", _sync_width)
@@ -695,6 +731,7 @@ class Dashboard:
 
         bar = tk.Frame(body, bg=BG)
         bar.pack(fill="x", pady=(0, 8))
+        self.res_bar = bar
 
         tk.Label(bar, text="资源管控", bg=BG, fg=TEXT, font=font(12, "bold")).pack(side="left")
         tk.Label(
@@ -834,15 +871,20 @@ class Dashboard:
         self.res_tree.tag_configure("throttle", foreground="#60a5fa")
         self.res_tree.tag_configure("idle", foreground=MUTED)
         self.res_tree.tag_configure("plain", foreground="#c9d1d9")
+        self.res_tree.tag_configure("cluster", foreground="#9aa5b1")
         self.res_tree.bind("<<TreeviewSelect>>", self._on_res_select)
         self.res_tree.bind("<Configure>", self._fit_res_columns)
+        self.res_tree.bind("<Configure>", lambda _e: self._toggle_res_tree_vbar(), add="+")
 
-        scroll = ttk.Scrollbar(
-            table_card, orient="vertical", command=self.res_tree.yview, style="Vertical.TScrollbar"
-        )
+        scroll = self._thin_vbar(table_card, self.res_tree.yview)
+        self.res_tree_vbar = scroll
         self.res_tree.configure(yscrollcommand=scroll.set)
-        scroll.pack(side="right", fill="y", pady=6)
-        self.res_tree.pack(side="left", fill="both", expand=True, padx=(6, 0), pady=6)
+        # 用 grid 而不是 pack：滚动条出现/消失只挤表格宽度，不会把表格压扁
+        table_card.rowconfigure(0, weight=1)
+        table_card.columnconfigure(0, weight=1)
+        self.res_tree.grid(row=0, column=0, sticky="nsew", padx=(6, 0), pady=6)
+        scroll.grid(row=0, column=1, sticky="ns", pady=6)
+        scroll.grid_remove()
 
         editor = self._card(tail)
         editor.pack(fill="x", pady=(8, 0))
@@ -881,6 +923,9 @@ class Dashboard:
             head, text="未选择", bg=CARD, fg=MUTED, font=font(8)
         )
         self.res_state_label.pack(side="left", padx=(8, 0))
+        # 归属/路径在这个位置补上：进程视图并进来之后，选中一行就能看到它属于谁、装在哪
+        self.res_detail = tk.Label(head, text="", bg=CARD, fg=MUTED, font=font(8), anchor="w")
+        self.res_detail.pack(side="left", padx=(10, 0))
 
         # 表单：两行两列，标签与输入框同排，提示只留一行短句，保证最小窗口也不撑高
         form = tk.Frame(editor, bg=CARD)
@@ -952,10 +997,50 @@ class Dashboard:
             )
 
         self._res_rows: list[dict[str, Any]] = []
+        self._res_row_by_iid: dict[str, dict[str, Any]] = {}
+        self._res_selected_row: dict[str, Any] = {}
         self._res_edit_index: int = -1
         self._res_selected_app: str = ""
         self._refresh_resource_page()
         self.root.after_idle(self._layout_resource_body)
+
+    def _thin_vbar(self, parent: tk.Widget, command: Any) -> ttk.Scrollbar:
+        """细身滚动条：无箭头、深色槽，出现在右侧不抢眼。"""
+        return ttk.Scrollbar(
+            parent, orient="vertical", command=command, style="Slim.Vertical.TScrollbar"
+        )
+
+    def _toggle_res_page_vbar(self) -> None:
+        """整页滚动条按需显隐：装得下就藏起来，把宽度全还给内容。"""
+        canvas = getattr(self, "res_canvas", None)
+        bar = getattr(self, "res_page_vbar", None)
+        if canvas is None or bar is None or not canvas.winfo_exists():
+            return
+        try:
+            need = self.res_body.winfo_height() > canvas.winfo_height() + 2
+        except Exception:
+            return
+        if need and not bar.winfo_ismapped():
+            bar.pack(side="right", fill="y")
+        elif not need and bar.winfo_ismapped():
+            bar.pack_forget()
+            canvas.yview_moveto(0.0)
+
+    def _toggle_res_tree_vbar(self) -> None:
+        """表格滚动条按需显隐：行数装得下时不占宽度，也避免留下一条"死条"。"""
+        tree = getattr(self, "res_tree", None)
+        bar = getattr(self, "res_tree_vbar", None)
+        if tree is None or bar is None or not tree.winfo_exists():
+            return
+        try:
+            first, last = tree.yview()
+        except Exception:
+            return
+        need = (last - first) < 0.999
+        if need and not bar.winfo_ismapped():
+            bar.grid()
+        elif not need and bar.winfo_ismapped():
+            bar.grid_remove()
 
     def _res_on_wheel(self, event: Any) -> None:
         """只在资源页可见且内容超出可视区时才接管滚轮，避免影响其它页。"""
@@ -976,7 +1061,11 @@ class Dashboard:
         canvas.yview_scroll(-1 * int(event.delta / 120), "units")
 
     def _layout_resource_body(self) -> None:
-        """按窗口高度分配表格行数：编辑器固定 185px，剩余全给表格，最少 5 行。"""
+        """按窗口高度分配表格行数：先决定哪些块显示，再把剩下的高度全给表格。
+
+        不再用"估算 chrome"的写法——每块的实际高度直接从控件读，窗口放大缩小时
+        表格能吃满剩余空间，不会出现底部一大片空黑。
+        """
         canvas = getattr(self, "res_canvas", None)
         tree = getattr(self, "res_tree", None)
         if canvas is None or tree is None:
@@ -985,7 +1074,7 @@ class Dashboard:
         width = canvas.winfo_width()
         if height <= 1:
             return
-        chrome = 96 + 40 + 205 + 24  # 标题 + 工具条 + 编辑器 + 图例（KPI 按需显示）
+
         kpi_frame = getattr(self, "res_kpi_frame", None)
         want_kpi = height >= 620
         if kpi_frame is not None and want_kpi != getattr(self, "_res_kpi_visible", None):
@@ -995,9 +1084,8 @@ class Dashboard:
                     kpi_frame.pack(fill="x", pady=(0, 8), before=self.res_toolbar)
             else:
                 kpi_frame.pack_forget()
-        if want_kpi:
-            chrome += 76
-        # 很矮的窗口先收起图例（三色圆点，随时可从「关于」页看说明），把高度让给表格
+
+        # 很矮的窗口先收图例、再收提示行，把高度让给表格和编辑器
         legend = getattr(self, "res_legend", None)
         want_legend = height >= 640
         if legend is not None and want_legend != getattr(self, "_res_legend_visible", None):
@@ -1006,12 +1094,35 @@ class Dashboard:
                 legend.pack(fill="x", pady=(6, 0))
             else:
                 legend.pack_forget()
-                chrome -= 24
-        table_px = max(160, height - chrome)
-        rows = max(5, int((table_px - 32) / 26))
+
+        hint = getattr(self, "res_hint", None)
+        want_hint = height >= 640
+        if hint is not None and want_hint != getattr(self, "_res_hint_visible", None):
+            self._res_hint_visible = want_hint
+            if want_hint:
+                hint.pack(fill="x", padx=14, pady=(0, 6))
+            else:
+                hint.pack_forget()
+
+        fixed = 12
+        for widget, visible in (
+            (getattr(self, "res_bar", None), True),
+            (kpi_frame, want_kpi),
+            (getattr(self, "res_toolbar", None), True),
+            (getattr(self, "res_editor_card", None), True),
+            (legend, bool(want_legend)),
+            (hint, bool(want_hint)),
+        ):
+            if widget is None or not visible:
+                continue
+            fixed += int(widget.winfo_reqheight()) + 8
+        table_px = max(160, height - fixed)
+        rows = max(5, int((table_px - 34) / 26))
         if rows != getattr(self, "_res_rows_shown", 0):
             self._res_rows_shown = rows
             tree.configure(height=rows)
+        self.root.after_idle(self._toggle_res_tree_vbar)
+        self.root.after_idle(self._toggle_res_page_vbar)
         # 窄窗口下 KPI 卡片与统计文字都收紧：只留数字/行数
         compact = width < 940
         if compact != getattr(self, "_res_kpi_compact", None):
@@ -1022,16 +1133,6 @@ class Dashboard:
                 else:
                     note.pack(side="left")
         self._res_compact_width = compact
-        # 极矮窗口把底部提示行也收起来（信息与状态行重复），保证编辑器完整落在可视区
-        hint = getattr(self, "res_hint", None)
-        want_hint = height >= 640
-        if hint is not None and want_hint != getattr(self, "_res_hint_visible", None):
-            self._res_hint_visible = want_hint
-            if want_hint:
-                hint.pack(fill="x", padx=14, pady=(0, 6))
-            else:
-                hint.pack_forget()
-                chrome -= 20
 
     def _res_error(self, text: str) -> None:
         """错误提示平时不占位置，只有出错时才出现，免得挤掉表格高度。"""
@@ -1155,7 +1256,7 @@ class Dashboard:
 
         def sort_key(row: dict[str, Any]) -> tuple:
             idle = bool(row.get("idle"))
-            kind_rank = 0 if row.get("kind") == "group" else 1
+            kind_rank = 0 if row.get("kind") in ("group", "cluster") else 1
             if field == "name":
                 value: Any = str(row.get("app") or "").lower()
                 return (idle, kind_rank, value)
@@ -1212,6 +1313,7 @@ class Dashboard:
         else:
             self._res_row_by_iid = getattr(self, "_res_row_by_iid", {})
         for position, row in enumerate(shown):
+            kind = row.get("kind")
             warn = bool(row.get("warn")) and not row.get("idle")
             if row.get("throttling"):
                 tags: tuple = ("throttle",)
@@ -1219,19 +1321,26 @@ class Dashboard:
                 tags = ("warn",)
             elif row.get("idle"):
                 tags = ("idle",)
+            elif not row.get("rule_app") and kind == "cluster":
+                tags = ("cluster",)
             elif not row.get("rule_app"):
                 tags = ("plain",)
             else:
                 tags = ()
-            kind = row.get("kind")
-            count = int(row.get("count") or 1)
+            count = int(row.get("count") or row.get("members") or 1)
             if kind == "group":
                 label = f"▣ {row.get('app') or ''}  ({row.get('members') or 0})"
+            elif kind == "cluster":
+                # 组内同名子簇：缩进 + 归属，一眼看出它属于哪个应用
+                owner = row.get("group_name") or ""
+                label = f"   ↳ {row.get('app') or ''} ×{count}"
+                if owner:
+                    label += f"  · {owner}"
             elif kind == "rule":
                 label = f"· {row.get('app') or ''}（未在运行）"
             else:
                 label = f"{row.get('app') or ''}" + (f"  ×{count}" if count > 1 else "")
-            if kind == "proc" and count > 1:
+            if kind in ("proc", "cluster") and count > 1:
                 pid_text = f"{count} 个"
             else:
                 pid_text = str(row.get("pid") or "")
@@ -1253,15 +1362,17 @@ class Dashboard:
                 self._res_row_by_iid[iid] = row
         self._res_keys = keys
         self._res_rows = shown
+        self.root.after_idle(self._toggle_res_tree_vbar)
         proc_total = sum(int(r.get("count") or 1) for r in rows if r.get("kind") == "proc")
         proc_rows = sum(1 for r in rows if r.get("kind") == "proc")
         groups_n = sum(1 for r in rows if r.get("kind") == "group" and not r.get("idle"))
+        clusters_n = sum(1 for r in rows if r.get("kind") == "cluster")
         if getattr(self, "_res_compact_width", False):
             self.res_count_label.configure(text=f"{len(shown)}/{len(rows)} 行")
         else:
             self.res_count_label.configure(
                 text=f"{len(shown)}/{len(rows)} 行 · 进程 {proc_total} 个（{proc_rows} 行）"
-                f" · 组 {groups_n} · 点列头排序"
+                f" · 组 {groups_n} · 子簇 {clusters_n} · 点列头排序"
             )
         if selected:
             self._res_syncing = True
@@ -1345,6 +1456,7 @@ class Dashboard:
         if app == self._res_selected_app and self.res_app_var.get().strip() == app:
             return  # 刷新导致的重选，不覆盖正在编辑的输入
         self._res_selected_app = app
+        self._res_selected_row = row
         rule_index = -1
         for index, rule in enumerate(self.cfg.resource_rules):
             if rule.app == app:
@@ -1357,6 +1469,7 @@ class Dashboard:
         self._res_error("")
         self.res_editor_title.configure(text=f"{app or '点上方任一行'}")
         self.res_app_var.set(app)
+        self._update_res_detail(app)
         if 0 <= index < len(self.cfg.resource_rules):
             rule = self.cfg.resource_rules[index]
             self.res_cpu_var.set(f"{rule.cpu_percent:g}")
@@ -1380,6 +1493,28 @@ class Dashboard:
             self.res_duty_var.set("不冻结")
             if hasattr(self, "res_state_label"):
                 self.res_state_label.configure(text="尚无规则，填好数值点保存即可", fg=MUTED)
+
+    def _update_res_detail(self, app: str) -> None:
+        """选中行显示归属与路径：组＝整棵进程树，子簇＝属于哪个应用，单进程＝所在目录。"""
+        label = getattr(self, "res_detail", None)
+        if label is None:
+            return
+        row = getattr(self, "_res_selected_row", {}) or {}
+        if not app or str(row.get("app") or "") != app:
+            label.configure(text="")
+            return
+        kind = row.get("kind")
+        exe = str(row.get("exe") or "")
+        folder = os.path.dirname(exe) if exe else ""
+        if kind == "group":
+            text = f"整组 {int(row.get('members') or 0)} 个进程"
+        elif kind == "cluster":
+            text = f"属 {row.get('group_name') or '?'} · {int(row.get('members') or 0)} 个进程"
+        else:
+            text = ""
+        if folder:
+            text = f"{text} · {folder}" if text else folder
+        label.configure(text=text)
 
     def _clear_res_editor(self) -> None:
         self._res_selected_app = ""

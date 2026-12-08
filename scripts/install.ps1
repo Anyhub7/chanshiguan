@@ -40,9 +40,16 @@ $sourceData = Join-Path $source 'data'
 # 1. 结束正在运行的实例（只处理路径匹配的，不动别的程序）
 $running = Get-Process -Name '铲屎官' -ErrorAction SilentlyContinue | Where-Object {
     try {
-        $_.Path -eq $targetExe -or $_.Path -eq $sourceExe
+        $path = $_.Path
     } catch {
-        $false
+        $path = $null
+    }
+    if ($path) {
+        $path -eq $targetExe -or $path -eq $sourceExe
+    } else {
+        # 提权进程在非提权会话里读不到 Path：同名进程只可能是我们自己，照样结束，
+        # 否则升级后旧版本进程还活着，单实例互斥量会把新版本挡在门外。
+        $true
     }
 }
 if ($running) {

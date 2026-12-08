@@ -2096,14 +2096,23 @@ def scenario_resource_table_ux() -> None:
         arrow_asc = "▲" in app.res_tree.heading("mem")["text"]
 
         # 内存口径：专用工作集必须不大于工作集（任务管理器「内存」列口径）
-        target_pid = next((r.get("pid") for r in proc_rows if r.get("pid")), None)
+        # 极小的常驻进程可能被系统压到 0MB（整块都在页文件里），所以挑一个读数 > 0 的进程来比
         metric_ok = True
         metric_note = "无可用进程"
+        target_pid = None
+        target_mem = 0.0
+        for row in proc_rows:
+            pid = row.get("pid")
+            if not pid:
+                continue
+            if float(row.get("mem_mb") or 0.0) > 1.0:
+                target_pid, target_mem = int(pid), float(row.get("mem_mb") or 0.0)
+                break
         if target_pid:
             import psutil
 
-            proc = psutil.Process(int(target_pid))
-            sample = Metrics().sample([int(target_pid)], time.time()).get(int(target_pid)) or {}
+            proc = psutil.Process(target_pid)
+            sample = Metrics().sample([target_pid], time.time()).get(target_pid) or {}
             ours = float(sample.get("rss_mb") or 0.0)
             total = proc.memory_info().rss / 1024 / 1024
             metric_ok = 0 < ours <= total + 1.0
