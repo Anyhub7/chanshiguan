@@ -69,6 +69,11 @@ def main(argv: list[str] | None = None) -> int:
 
     try:
         cfg = Config.load(config_path)
+        # 规则被清空（升级/写坏）时自动从 .bak / .pre-* 捞回最近一份，避免用户白设
+        if not cfg.resource_rules:
+            rescued = Config.rescue_resource_rules(config_path)
+            if rescued:
+                cfg.resource_rules = rescued
     except (OSError, ValueError) as exc:
         print(f"配置读取失败：{exc}", file=sys.stderr)
         return 3

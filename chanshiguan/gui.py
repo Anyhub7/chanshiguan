@@ -735,13 +735,14 @@ class Dashboard:
         self.res_bar = bar
 
         tk.Label(bar, text="资源管控", bg=BG, fg=TEXT, font=font(12, "bold")).pack(side="left")
-        tk.Label(
+        self.res_subtitle = tk.Label(
             bar,
             text="CPU/内存＝硬限 · 磁盘/GPU/网络＝降权监测",
             bg=BG,
             fg=MUTED,
             font=font(9),
-        ).pack(side="left", padx=(10, 0))
+        )
+        self.res_subtitle.pack(side="left", padx=(10, 0))
 
         self.res_sample_pill = tk.Label(
             bar,
@@ -832,6 +833,10 @@ class Dashboard:
         ).pack(side="left")
         self.res_count_label = tk.Label(toolbar, text="", bg=BG, fg=MUTED, font=font(8))
         self.res_count_label.pack(side="right")
+        self.res_release_btn = self._button(
+            toolbar, "解除全部限制", self._release_all_limits, accent=False
+        )
+        self.res_release_btn.pack(side="right", padx=(0, 10))
 
         table_card = self._card(body)
         table_card.pack(fill="both", expand=True)
@@ -952,9 +957,12 @@ class Dashboard:
             btn.pack(side="right", padx=pad)
             if text == "保存":
                 self.res_save_btn = btn
-        tk.Label(foot, text="超限动作", bg=CARD, fg=MUTED, font=font(9)).pack(side="left")
+        duty_wrap = tk.Frame(foot, bg=CARD)
+        duty_wrap.pack(side="left")
+        self.res_duty_wrap = duty_wrap
+        tk.Label(duty_wrap, text="超限动作", bg=CARD, fg=MUTED, font=font(9)).pack(side="left")
         duty = ttk.Combobox(
-            foot,
+            duty_wrap,
             textvariable=self.res_duty_var,
             values=("不冻结", "GPU 超限时冻结", "连接超限时冻结"),
             state="readonly",
@@ -1218,7 +1226,7 @@ class Dashboard:
         if width <= 80 or abs(width - getattr(self, "_res_last_width", 0)) < 6:
             return
         self._res_last_width = width
-        show_gpu = width >= 600
+        show_gpu = width >= 700
         columns = ("target", "pid", "cpu", "mem", "disk", "gpu", "constraint")
         self.res_tree.configure(
             displaycolumns=[c for c in columns if c != "gpu" or show_gpu]
@@ -1228,14 +1236,40 @@ class Dashboard:
             fixed = {"pid": 66, "cpu": 52, "mem": 66, "disk": 66, "gpu": 56}
         else:
             fixed = {"pid": 66, "cpu": 52, "mem": 66, "disk": 66}
-        constraint = min(220, max(176, int(avail * (0.26 if show_gpu else 0.30))))
-        target = max(140, avail - sum(fixed.values()) - constraint)
+        constraint = min(220, max(150, int(avail * (0.26 if show_gpu else 0.30))))
+        target = max(120, avail - sum(fixed.values()) - constraint)
         for key, value in (*fixed.items(), ("constraint", constraint), ("target", target)):
             self.res_tree.column(key, width=value, stretch=key in ("target", "constraint"))
+        self._fit_res_secondary(width)
         # 列宽变了，约束列的裁剪长度也得跟着重算，否则窄窗口会白省略半个词
         if abs(constraint - getattr(self, "_res_last_constraint", 0)) >= 6:
             self._res_last_constraint = constraint
             self.root.after_idle(self._refresh_resource_page)
+
+    def _fit_res_secondary(self, width: int) -> None:
+        """窄窗口轮流收起次要控件，保证主信息（列表 + 输入 + 保存）永远完整。
+
+        顺序：先收副标题（<900），再收「超限动作」下拉（<760）。这样 880×600 下
+        底部按钮和两个勾选框都不会被挤成半个字。
+        """
+        subtitle = getattr(self, "res_subtitle", None)
+        duty = getattr(self, "res_duty_wrap", None)
+        if subtitle is not None:
+            want = width >= 900
+            if want != getattr(self, "_res_subtitle_visible", None):
+                self._res_subtitle_visible = want
+                if want:
+                    subtitle.pack(side="left", padx=(10, 0))
+                else:
+                    subtitle.pack_forget()
+        if duty is not None:
+            want = width >= 760
+            if want != getattr(self, "_res_duty_visible", None):
+                self._res_duty_visible = want
+                if want:
+                    duty.pack(side="left")
+                else:
+                    duty.pack_forget()
 
     def _res_field(
         self, parent: tk.Widget, row: int, col: int, label: str, var: tk.StringVar, width: int
@@ -1705,6 +1739,31 @@ class Dashboard:
             return
         self._res_edit_index = target
         self._res_selected_app = app
+        self._refresh_resource_page()
+
+    def _release_all_limits(self) -> None:
+        """应急出口：撤掉此刻所有已施加的限制（Job/降权/告警），并暂停管控。
+
+        规则本身保留——下次点「● 已开启」重新打开管控时按原规则继续。
+        """
+        manager = getattr(self.engine, "resources", None) if self.engine else None
+        released = 0
+        if manager is not None:
+            try:
+                released = manager.release_all()
+            except Exception as exc:
+                self._res_error(f"解除限制失败：{exc}")
+                return
+        try:
+            fresh = Config.load(self.config_path)
+        except Exception as exc:
+            self._res_error(f"配置读取失败：{exc}")
+            return
+        fresh.resource_control_enabled = False
+        if not self._commit_config(
+            fresh, f"已解除全部限制（{released} 个目标），资源管控暂停；规则仍保留", soft=True
+        ):
+            return
         self._refresh_resource_page()
 
     def _toggle_resource_control(self) -> None:
@@ -2428,6 +2487,8 @@ def main(argv: list[str] | None = None) -> int:
 
 if __name__ == "__main__":  # pragma: no cover
     raise SystemExit(main())
+
+
 
 
 

@@ -267,6 +267,32 @@ class ConfigTest(unittest.TestCase):
                 data = json.load(fp)
             self.assertIn("require_admin", data)
 
+    def test_save_keeps_previous_copy_and_rescue_rules(self):
+        """保存时留 .bak；规则被清空后能从中恢复，且不碰其它配置项。"""
+        from chanshiguan.config import Config, ResourceRule
+
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "config.json")
+            cfg = Config.default()
+            cfg.resource_rules = [
+                ResourceRule(app="wechat.exe", mem_mb=100, background=True),
+            ]
+            cfg.save(path)
+            # 第二次保存：旧文件（含规则）应留下 .bak
+            cfg2 = Config.load(path)
+            cfg2.resource_rules = []
+            cfg2.save(path)
+
+            rescued = Config.rescue_resource_rules(path)
+            self.assertEqual([r.app for r in rescued], ["wechat.exe"])
+            self.assertEqual(rescued[0].mem_mb, 100)
+            self.assertTrue(rescued[0].background)
+
+            # 现有配置里的其它值不受影响
+            current = Config.load(path)
+            self.assertEqual(current.resource_rules, [])
+            self.assertEqual(current.scan_interval_ms, cfg.scan_interval_ms)
+
 
 class StoreTest(unittest.TestCase):
     def setUp(self):

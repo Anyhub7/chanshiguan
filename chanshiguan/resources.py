@@ -962,7 +962,8 @@ class ResourceManager:
         self._denied.clear()
         self._warn_at.clear()
         for state in list(self._states.values()):
-            if state.protected:
+            if state.protected or state.system:
+                # 系统目录里的进程只列不管：一条通配规则误命中 svchost/lsass 就可能让系统起不来
                 state.rule = None
                 continue
             if not self.enabled:
@@ -1006,6 +1007,27 @@ class ResourceManager:
         state.cpu_rate = state.mem_bytes = 0
         self.metrics.forget([state.root_pid])
 
+    def release_all(self) -> int:
+        """一键解除所有已施加的限制：撤 Job、还优先级、清告警位（规则本身保留）。
+
+        "某个程序被限制得打不开了"时的应急出口——先放开本机，再慢慢查出是哪条规则的事。
+        """
+        count = 0
+        for state in list(self._states.values()):
+            if state.job is not None or state.assigned or state.background_pids or state.throttling:
+                count += 1
+            self._reset_state(state)
+            state.rule = None
+            state.warn.clear()
+        self._denied.clear()
+        self._warn_at.clear()
+        try:
+            self.gpu.stop()
+        except Exception:
+            pass
+        self._gpu_wanted = False
+        return count
+
     # ---------- 未归组的独立进程 ----------
 
     def _sync_processes(self, active: list, procs: dict) -> None:
@@ -1023,7 +1045,8 @@ class ResourceManager:
             if pid in in_group:
                 continue
             name = str(getattr(info, "name", "") or "")
-            protected = name.lower() in PROTECTED_NAMES
+            system = _under_windows(str(getattr(info, "exe", "") or ""))
+            protected = name.lower() in PROTECTED_NAMES or system
             if not protected and not self._controllable(info):
                 continue
             alive.add(pid)

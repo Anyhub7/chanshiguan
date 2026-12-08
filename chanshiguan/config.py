@@ -466,10 +466,25 @@ class Config:
 
     def save(self, path: str) -> None:
         os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
+        # 覆盖前留一份上一版：配置写坏或升级出错时还能捞回来（.bak 只保留最近一次）
+        try:
+            if os.path.exists(path):
+                shutil.copy2(path, path + ".bak")
+        except OSError:
+            pass
         tmp = path + ".tmp"
         with open(tmp, "w", encoding="utf-8") as fp:
             json.dump(self.to_dict(), fp, ensure_ascii=False, indent=2)
         os.replace(tmp, path)
+
+    @classmethod
+    def rescue_resource_rules(cls, path: str) -> list["ResourceRule"]:
+        """从备份里恢复资源规则（仅在当前配置里的规则为空时调用）。"""
+        raw = recover_rules_from_backup(path)
+        rules = [ResourceRule.from_dict(r) for r in raw if isinstance(r, dict)]
+        for rule in rules:
+            _normalize_resource_rule(rule)
+        return [r for r in rules if r.app]
 
     @classmethod
     def default(cls) -> "Config":
@@ -538,11 +553,45 @@ def upgrade_config_file(path: str) -> tuple[bool, list[str]]:
         return (False, [])
 
     os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
+    # 升级前留底，任何一次改写都能回溯到"升级前那一刻"
+    try:
+        shutil.copy2(path, f"{path}.pre-{int(time.time())}")
+    except OSError:
+        pass
     tmp = path + ".tmp"
     with open(tmp, "w", encoding="utf-8") as fp:
         json.dump(merged, fp, ensure_ascii=False, indent=2)
     os.replace(tmp, path)
     return (True, added)
+
+
+def recover_rules_from_backup(path: str) -> list[dict]:
+    """用户规则被清空/丢失时，从 ``config.json.bak`` 或 ``*.pre-*`` 里捞回最近的一份。
+
+    只捞 ``resource_rules`` 这一个列表，其余配置保持现状——恢复规则比恢复整份配置安全。
+    """
+    folder = os.path.dirname(os.path.abspath(path))
+    candidates = []
+    bak = path + ".bak"
+    if os.path.exists(bak):
+        candidates.append(bak)
+    try:
+        for name in os.listdir(folder):
+            if name.startswith(os.path.basename(path) + ".pre-"):
+                candidates.append(os.path.join(folder, name))
+    except OSError:
+        pass
+    candidates.sort(key=lambda p: os.path.getmtime(p), reverse=True)
+    for candidate in candidates:
+        try:
+            with open(candidate, "r", encoding="utf-8") as fp:
+                data = json.load(fp)
+        except (OSError, ValueError, json.JSONDecodeError):
+            continue
+        rules = data.get("resource_rules") if isinstance(data, dict) else None
+        if isinstance(rules, list) and rules:
+            return rules
+    return []
 
 
 def _main(argv: list[str]) -> int:

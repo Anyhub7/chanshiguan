@@ -236,6 +236,57 @@ class ManagerTests(unittest.TestCase):
         manager.tick({}, {}, now=time.time() + 1)
         self.assertNotIn(-own, manager._states)
 
+    def test_system_process_never_gets_rule(self) -> None:
+        """系统目录里的进程即便名字撞上规则也绝不施限，只在小字标注只读。"""
+        from types import SimpleNamespace
+
+        manager, _ = self._manager([rule(app="svchost.exe", mem_mb=30)])
+        procs = {
+            -1: SimpleNamespace(pid=4, name="svchost.exe", exe=r"C:\Windows\System32\svchost.exe", ppid=0),
+        }
+        procs = {4: procs[-1]}
+        manager.tick({}, procs, now=time.time())
+        state = manager._states.get(-4)
+        self.assertIsNotNone(state)
+        self.assertTrue(state.system)
+        self.assertTrue(state.protected)
+        self.assertIsNone(state.rule)
+        self.assertIsNone(state.job)
+
+    def test_release_all_drops_limits_but_keeps_nothing_applied(self) -> None:
+        """应急解除：已施加的限制全部撤掉，规则对象本层不再挂载。"""
+        from types import SimpleNamespace
+        from unittest import mock
+
+        class _FakeJob:
+            def __init__(self) -> None:
+                self.assigned: list[int] = []
+                self.closed = False
+
+            def apply(self, cpu_rate: int, mem_total_bytes: int) -> tuple[bool, str]:
+                return True, ""
+
+            def assign(self, pid: int) -> tuple[bool, int]:
+                self.assigned.append(pid)
+                return True, 0
+
+            def close(self) -> None:
+                self.closed = True
+
+        manager, _ = self._manager([rule(app="Heavy.exe", mem_mb=50)])
+        own = os.getpid()
+        procs = {own: SimpleNamespace(pid=own, name="Heavy.exe", exe=r"E:\Heavy\Heavy.exe", ppid=1)}
+        with mock.patch("chanshiguan.resources.JobControl", _FakeJob):
+            manager.tick({}, procs, now=time.time())
+        state = manager._states[-own]
+        self.assertIsNotNone(state.job)
+        released = manager.release_all()
+        self.assertEqual(released, 1)
+        self.assertIsNone(state.job)
+        self.assertIsNone(state.rule)
+        self.assertEqual(state.assigned, set())
+        self.assertEqual(manager.snapshot()["controlled"], 0)
+
     def test_refresh_rules_reapplies_without_restart(self) -> None:
         """改规则后原地重施：旧 Job 关闭、新上限生效、不重建进程组。"""
         from types import SimpleNamespace
