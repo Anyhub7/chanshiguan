@@ -68,9 +68,18 @@ if (-not (Test-Path $targetData) -and (Test-Path $sourceData)) {
 # 3. 覆盖程序文件（排除 data，数据目录永不参与镜像同步）
 # 排除项用**源端**路径：目标端路径含中文，提权子进程按路径传参时可能被
 # 按 ANSI 处理而匹配不上，从而把镜像连 data 一起推过去（1.8.7 之前踩过）。
-if (Test-Path (Join-Path $targetData 'config.json')) {
-    Copy-Item (Join-Path $targetData 'config.json') (Join-Path $targetData 'config.json.installbak') -Force
+#
+# 另外两道保险：升级前把整个 data 目录复制一份到 build\，同步完逐项核对
+# 配置哈希，一旦被动过立刻用副本还原并报错退出——用户的规则绝不能被覆盖。
+$stamp = Get-Date -Format 'yyyyMMdd-HHmmss'
+$dataGuard = Join-Path $root ("build\data_升级前_$stamp")
+if (Test-Path $targetData) {
+    Copy-Item $targetData $dataGuard -Recurse -Force
+    Write-Host "数据目录已备份：$dataGuard"
 }
+$cfgPath = Join-Path $targetData 'config.json'
+$cfgHashBefore = if (Test-Path $cfgPath) { (Get-FileHash $cfgPath).Hash } else { $null }
+
 $rcArgs = @(
     $source, $Target, '/MIR', '/XD', $sourceData, $targetData,
     '/NFL', '/NDL', '/NJH', '/NJS', '/NP'
@@ -80,7 +89,15 @@ if ($LASTEXITCODE -ge 8) {
     Write-Error "复制程序文件失败，robocopy 退出码 $LASTEXITCODE"
     exit 1
 }
-Write-Host "程序文件已更新：$targetExe"
+
+$cfgHashAfter = if (Test-Path $cfgPath) { (Get-FileHash $cfgPath).Hash } else { $null }
+$dbOk = Test-Path (Join-Path $targetData 'chanshiguan.db')
+if (($cfgHashBefore -and $cfgHashBefore -ne $cfgHashAfter) -or (-not $dbOk)) {
+    Copy-Item $dataGuard $targetData -Recurse -Force
+    Write-Error "镜像同步动到了 data 目录，已用 $dataGuard 整体还原；请检查 /XD 参数"
+    exit 1
+}
+Write-Host "程序文件已更新：$targetExe（data 未被动过）"
 
 # 4. 配置升级：只补新增字段，不覆盖用户值
 $cfgPath = Join-Path $targetData 'config.json'
