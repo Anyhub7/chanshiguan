@@ -419,6 +419,100 @@ class EngineScenarioTest(unittest.TestCase):
         skips = self.events("cleanup_skip")
         self.assertTrue(any(row["result"] == "has_window" for row in skips))
 
+    def test_rule_claimed_child_with_window_is_not_promoted(self):
+        """用户规则写明"子进程跟着主程序退出"时，绝不升成独立组。
+
+        真实案例：同花顺配了 hexin.exe → hexinhelper.exe，但 hexinhelper 有自己的
+        辅助窗口，旧的升组启发式把它提成独立应用组，主程序退出后就被漏掉了。
+        """
+        self.cfg.app_children = [
+            AppChildren(app="hexin.exe", children=["hexinhelper.exe"])
+        ]
+        visible: set[int] = set()
+        engine = Engine(self.cfg, self.store, window_provider=lambda: visible)
+        app = make(1000, 500, "hexin.exe", r"E:\Apps\Foo\hexin.exe", 100.0)
+        helper = make(
+            1001, 1000, "hexinhelper.exe", r"E:\Apps\Foo\hexinhelper.exe", 100.5
+        )
+
+        visible.add(1000)
+        with mock.patch(
+            "chanshiguan.engine.iter_processes", return_value=[CMD, app, helper]
+        ):
+            engine.scan_once(now=100.0)
+
+        visible.add(1001)  # 辅助进程自己有窗口：旧的启发式会在这里升组
+        with mock.patch(
+            "chanshiguan.engine.iter_processes", return_value=[CMD, app, helper]
+        ):
+            engine.scan_once(now=101.0)
+
+        state = engine.snapshot_state()
+        self.assertEqual([g["root_pid"] for g in state], [1000])
+        member = {m["pid"]: m for m in state[0]["members"]}[1001]
+        self.assertTrue(member["rule_id"])
+
+        with mock.patch(
+            "chanshiguan.engine.iter_processes", return_value=[CMD, helper]
+        ):
+            engine.scan_once(now=102.0)
+        with mock.patch(
+            "chanshiguan.engine.terminate_process", return_value="graceful"
+        ) as term:
+            with mock.patch(
+                "chanshiguan.engine.iter_processes", return_value=[CMD, helper]
+            ):
+                engine.scan_once(now=104.0)
+        self.assertEqual(term.call_args.args[0], 1001)
+
+    def test_rule_claimed_root_is_absorbed_into_main_group(self):
+        """辅助进程比主程序先起来、先自成一组时，规则仍要把它并回主程序组。
+
+        真实案例：同花顺 launcher 链里 hexinhelper.exe 先启动，自己成了一组；
+        主程序随后启动，主程序退出后这个组就留下来成了孤儿。
+        """
+        self.cfg.app_children = [
+            AppChildren(app="hexin.exe", children=["hexinhelper.exe"])
+        ]
+        visible: set[int] = set()
+        engine = Engine(self.cfg, self.store, window_provider=lambda: visible)
+        helper = make(
+            1001, 9999, "hexinhelper.exe", r"E:\Apps\Foo\hexinhelper.exe", 100.0
+        )
+
+        visible.add(1001)
+        with mock.patch(
+            "chanshiguan.engine.iter_processes", return_value=[CMD, helper]
+        ):
+            engine.scan_once(now=100.0)
+        self.assertEqual([g["root_pid"] for g in engine.snapshot_state()], [1001])
+
+        app = make(1000, 500, "hexin.exe", r"E:\Apps\Foo\hexin.exe", 100.5)
+        visible.add(1000)
+        with mock.patch(
+            "chanshiguan.engine.iter_processes", return_value=[CMD, app, helper]
+        ):
+            engine.scan_once(now=101.0)
+
+        state = [g for g in engine.snapshot_state() if g["status"] != "closed"]
+        self.assertEqual([g["root_pid"] for g in state], [1000])
+        member = {m["pid"]: m for m in state[0]["members"]}[1001]
+        self.assertEqual(member["basis"], "rule")
+        self.assertTrue(member["rule_id"])
+
+        with mock.patch(
+            "chanshiguan.engine.iter_processes", return_value=[CMD, helper]
+        ):
+            engine.scan_once(now=102.0)
+        with mock.patch(
+            "chanshiguan.engine.terminate_process", return_value="terminated"
+        ) as term:
+            with mock.patch(
+                "chanshiguan.engine.iter_processes", return_value=[CMD, helper]
+            ):
+                engine.scan_once(now=104.0)
+        self.assertEqual(term.call_args.args[0], 1001)
+
     def test_tree_member_with_visible_window_is_still_cleaned(self):
         """父子依据的成员是本应用的附属进程，带窗口也要随主进程清理。
 

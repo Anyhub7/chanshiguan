@@ -66,8 +66,13 @@ if (-not (Test-Path $targetData) -and (Test-Path $sourceData)) {
 }
 
 # 3. 覆盖程序文件（排除 data，数据目录永不参与镜像同步）
+# 排除项用**源端**路径：目标端路径含中文，提权子进程按路径传参时可能被
+# 按 ANSI 处理而匹配不上，从而把镜像连 data 一起推过去（1.8.7 之前踩过）。
+if (Test-Path (Join-Path $targetData 'config.json')) {
+    Copy-Item (Join-Path $targetData 'config.json') (Join-Path $targetData 'config.json.installbak') -Force
+}
 $rcArgs = @(
-    $source, $Target, '/MIR', '/XD', $targetData,
+    $source, $Target, '/MIR', '/XD', $sourceData, $targetData,
     '/NFL', '/NDL', '/NJH', '/NJS', '/NP'
 )
 & robocopy @rcArgs | Out-Null

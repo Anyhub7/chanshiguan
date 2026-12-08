@@ -115,6 +115,24 @@ def same_install_root(target_path: str, root_path: str) -> bool:
     return is_within(target_path, root)
 
 
+def group_root_is_target(
+    rule: ManualRule,
+    root_name: str,
+    root_path: str,
+    main_path: str = "",
+) -> bool:
+    """某个组的根进程是否就是这条规则要管的那个子进程。
+
+    用于"辅助进程比主程序先起、已经自成一组"的场景：主程序不能再被同目录
+    规则并进这一组，而应由它建组、再把辅助进程并回来。
+    """
+    if not _entry_matches(root_name, root_path, rule.target_name, rule.target_path):
+        return False
+    if rule.target_path or not main_path:
+        return True
+    return same_install_root(root_path, main_path)
+
+
 def rule_matches_target(
     rule: ManualRule,
     info: ProcessInfo,

@@ -182,6 +182,7 @@ class Engine:
             # 只由伴生服务那一套（含护栏与分级绑定）决定要不要纳管。
             self._service_child_pids = self._service_child_pids_of(snapshot)
             self._collect_members(snapshot, now, visible)
+            self._absorb_rule_roots(snapshot, now)
             self._capture_companion_services(snapshot, now, self._service_child_pids)
             self._run_due_cleanup(snapshot, now, visible)
             if self.resources is not None:
@@ -494,6 +495,90 @@ class Engine:
         """组结构变化：所有"判定失败"的结论作废，下一轮重新尝试归属。"""
         self._group_epoch += 1
 
+    # ------------------------------------------------------- 规则认领的独立组回收
+
+    def _absorb_rule_roots(
+        self,
+        snapshot: dict[int, ProcessInfo],
+        now: float,
+    ) -> None:
+        """把"先起来、后来才被规则认领"的独立组并回主程序组。
+
+        同一种漏杀的另一个入口：辅助进程比主程序先启动（同花顺 launcher 链），
+        它先自成一组；主程序随后启动，规则明明写着"跟着主程序退出"，但已有的
+        组不会重新归属，主程序退出后这个组就留了下来。这里按规则方向单向归并：
+        只有当本组 root 命中某条启用规则的 target、且那条规则的主程序另有活组
+        时才合并，绝不反向吞并主程序组。
+        """
+        if not self._rules:
+            return
+        active = [g for g in self.groups.values() if g.status == GROUP_ACTIVE]
+        if len(active) < 2:
+            return
+        for group in list(active):
+            if group.status != GROUP_ACTIVE:
+                continue
+            info = snapshot.get(group.root_pid)
+            if info is None or abs(info.create_time - group.create_time) > 1.0:
+                continue
+            for rule in self._rules:
+                if not rule.enabled:
+                    continue
+                if not ownership.rule_matches_target(rule, info, group.root_exe):
+                    continue
+                parent = None
+                for other in active:
+                    if other.gid == group.gid or other.status != GROUP_ACTIVE:
+                        continue
+                    if not ownership.rule_matches_main(
+                        rule, other.root_name, other.root_exe
+                    ):
+                        continue
+                    if ownership.rule_matches_target(rule, info, other.root_exe):
+                        parent = other
+                        break
+                if parent is None:
+                    continue
+                self._merge_group_into(group, parent, rule.id, now)
+                break
+
+    def _merge_group_into(
+        self,
+        group: Group,
+        parent: Group,
+        rule_id: str,
+        now: float,
+    ) -> None:
+        moved = 0
+        for member in list(group.members.values()):
+            if member.pid == parent.root_pid:
+                continue
+            if group.root_pid == member.pid:
+                member.basis = "rule"
+                member.rule_id = rule_id
+            elif member.basis != "service":
+                member.basis = "rule"
+            parent.members[member.pid] = member
+            self.pid_index[member.pid] = parent.gid
+            if self.resources is not None:
+                self.resources.on_member_left(group.gid, member.pid)
+                self.resources.on_member(parent, member.pid)
+            moved += 1
+        if self.resources is not None:
+            self.resources.on_group_closed(group.gid)
+        group.status = GROUP_CLOSED
+        self._bump_epoch()
+        self.log(
+            "group_absorbed",
+            gid=parent.gid,
+            pid=group.root_pid,
+            name=group.root_name,
+            path=group.root_exe,
+            basis="rule",
+            result="absorbed",
+            detail=f"由 gid={group.gid} 并回主程序组，带入 {moved} 个进程，rule={rule_id}",
+        )
+
     # ------------------------------------------------------- 子应用独立成组
 
     def _should_promote(
@@ -513,10 +598,30 @@ class Engine:
             return False
         if group is None or group.status == GROUP_CLOSED or group.root_pid == info.pid:
             return False
+        # 显式规则优先：用户在「应用子进程」里写明了"hexin.exe → hexinhelper.exe，
+        # 跟着主程序一起退出"，这条意图比"它有自己窗口"这种启发式更强，
+        # 命中的进程一律留在主程序组里，不升组（否则主程序退出时它就被漏掉了）。
+        if self._claimed_as_child(info, group):
+            return False
         parent = snapshot.get(info.ppid)
         if parent is None:
             return False
         return str(info.name).lower() != str(parent.name).lower()
+
+    def _claimed_as_child(self, info: ProcessInfo, group: Group) -> bool:
+        """该进程是否被某条启用的「应用子进程 / 手动关联」规则认领到这个组。"""
+        return bool(self._claiming_rule_id(info, group))
+
+    def _claiming_rule_id(self, info: ProcessInfo, group: Group) -> str:
+        """返回认领该进程的规则 id（没有则空串）。"""
+        for rule in self._rules:
+            if not rule.enabled:
+                continue
+            if not ownership.rule_matches_main(rule, group.root_name, group.root_exe):
+                continue
+            if ownership.rule_matches_target(rule, info, group.root_exe):
+                return rule.id
+        return ""
 
     def _promote_subapp(
         self,
@@ -586,6 +691,20 @@ class Engine:
         self._join(group, info, "tree", now)
         return True
 
+    def _rule_main_owns_root(self, info: ProcessInfo, group: Group) -> bool:
+        """info 是某条规则的主程序，而 group 的根正是它的子进程。"""
+        path = info.effective_path or info.exe
+        for rule in self._rules:
+            if not rule.enabled:
+                continue
+            if not ownership.rule_matches_main(rule, info.name, path):
+                continue
+            if ownership.group_root_is_target(
+                rule, group.root_name, group.root_exe, path
+            ):
+                return True
+        return False
+
     def _try_join_by_dir(self, info: ProcessInfo, now: float) -> bool:
         if not self.cfg.enable_directory_same_origin:
             return False
@@ -596,6 +715,8 @@ class Engine:
             if not group.dir_origin_enabled:
                 continue
             if group.root_pid == info.pid:
+                continue
+            if self._rule_main_owns_root(info, group):
                 continue
             matched, depth = ownership.dir_origin_match(
                 info,
@@ -654,6 +775,10 @@ class Engine:
         rule_id: str = "",
         service_name: str = "",
     ) -> None:
+        if not rule_id and basis in ("tree", "dir"):
+            # 已被用户规则认领的进程记下 rule_id：清理时不再用"有窗口"当成
+            # 用户正开着它的证据（同花顺 hexinhelper.exe 就带自己的窗口）。
+            rule_id = self._claiming_rule_id(info, group)
         group.members[info.pid] = Member(
             pid=info.pid,
             name=info.name,
@@ -1057,6 +1182,7 @@ class Engine:
                 continue
             if (
                 member.basis == "dir"
+                and not member.rule_id
                 and visible is not None
                 and member.pid in visible
             ):
@@ -1224,6 +1350,11 @@ class Engine:
                     group.root_cmdline,
                 )
                 if matched:
+                    rule_id = self._claiming_rule_id(info, group)
+                    if rule_id:
+                        # 规则已明确认领：即便它开着窗口，也是本应用的附属
+                        self._join(group, info, "rule", now, rule_id=rule_id)
+                        continue
                     if visible is not None and info.pid in visible:
                         self._note_skip(info, "has_window")
                         continue
