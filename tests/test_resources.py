@@ -226,8 +226,11 @@ class ManagerTests(unittest.TestCase):
         self.assertEqual(solo.assigned, {own})
         self.assertEqual(manager.snapshot()["controlled"], 1)
         self.assertIn("resource_applied", logs)
-        # 系统进程不进清单
-        self.assertNotIn(-4, manager._states)
+        # 系统关键进程照常列出（跟任务管理器对齐），但只读、不施加任何限制
+        self.assertIn(-4, manager._states)
+        self.assertTrue(manager._states[-4].protected)
+        self.assertIsNone(manager._states[-4].rule)
+        self.assertIsNone(manager._states[-4].job)
 
         # 进程退出后状态与限制一起释放
         manager.tick({}, {}, now=time.time() + 1)

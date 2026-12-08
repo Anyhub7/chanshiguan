@@ -776,6 +776,29 @@ def _under_windows(path: str) -> bool:
         return False
 
 
+# 真正不能碰的：动一下就可能整机蓝屏或登录失效。其余系统进程照常列出（任务管理器也列）
+PROTECTED_NAMES = frozenset(
+    {
+        "system",
+        "system idle process",
+        "registry",
+        "memory compression",
+        "secure system",
+        "smss.exe",
+        "csrss.exe",
+        "wininit.exe",
+        "services.exe",
+        "lsass.exe",
+        "lsaiso.exe",
+        "winlogon.exe",
+        "fontdrvhost.exe",
+        "dwm.exe",
+        "audiodg.exe",
+        "wudfhost.exe",
+    }
+)
+
+
 @dataclass
 class _State:
     gid: int
@@ -784,6 +807,8 @@ class _State:
     kind: str = "group"  # group＝应用组；proc＝未归组的单个进程；cluster＝组内同名子簇
     exe: str = ""
     group_name: str = ""
+    system: bool = False
+    protected: bool = False
     targets: list[int] = field(default_factory=list)
     trim_at: float = 0.0
     trim_gap: float = 0.0
@@ -846,6 +871,7 @@ class ResourceManager:
             root_pid=group.root_pid,
             kind="group",
             exe=getattr(group, "root_exe", "") or "",
+            targets=[group.root_pid],
         )
         self._states[group.gid] = state
         rule = policy.match_rule(self.rules, group.root_name, group.root_exe)
@@ -861,12 +887,37 @@ class ResourceManager:
 
     def on_member(self, group, pid: int) -> None:
         state = self._states.get(group.gid)
-        if state is None or state.rule is None:
+        if state is None:
+            return
+        if pid not in state.targets:
+            state.targets.append(pid)
+        if state.rule is None:
             return
         if len(state.assigned) < self.MAX_MEMBERS:
             self._assign(state, pid)
         if state.rule.background:
             self._soft(state, pid)
+
+    def on_member_left(self, gid: int, pid: int) -> None:
+        """成员被拆到别的组：旧 Job 里还含它，必须重建成只剩当前成员。
+
+        否则同一个进程会被旧组的上限继续夹着，等于两套规则互相打架。
+        """
+        state = self._states.get(gid)
+        if state is None:
+            return
+        state.assigned.discard(pid)
+        state.background_pids.discard(pid)
+        if pid in state.targets:
+            state.targets.remove(pid)
+        self.metrics.forget([pid])
+        if state.job is None or state.rule is None:
+            return
+        self._reset_state(state)
+        self._apply_limits(state)
+        if state.rule.background:
+            for item in [state.root_pid, *state.targets]:
+                self._soft(state, item)
 
     def on_group_closed(self, gid: int) -> None:
         state = self._states.pop(gid, None)
@@ -911,6 +962,9 @@ class ResourceManager:
         self._denied.clear()
         self._warn_at.clear()
         for state in list(self._states.values()):
+            if state.protected:
+                state.rule = None
+                continue
             if not self.enabled:
                 self._reset_state(state)
                 state.rule = None
@@ -966,7 +1020,11 @@ class ResourceManager:
             in_group.update(group.members)
         alive: set[int] = set()
         for pid, info in procs.items():
-            if pid in in_group or not self._controllable(info):
+            if pid in in_group:
+                continue
+            name = str(getattr(info, "name", "") or "")
+            protected = name.lower() in PROTECTED_NAMES
+            if not protected and not self._controllable(info):
                 continue
             alive.add(pid)
             key = -pid
@@ -974,12 +1032,17 @@ class ResourceManager:
                 continue
             state = _State(
                 gid=key,
-                name=getattr(info, "name", str(pid)),
+                name=name or str(pid),
                 root_pid=pid,
                 kind="proc",
                 exe=getattr(info, "exe", "") or "",
+                system=_under_windows(str(getattr(info, "exe", "") or "")),
+                protected=protected,
             )
             self._states[key] = state
+            if protected:
+                # 列出来是为了"看得见"，但绝不给它们设上限：动一下可能整机蓝屏或掉登录
+                continue
             rule = policy.match_rule(self.rules, state.name, state.exe)
             state.rule = rule
             if rule is None:
@@ -1039,6 +1102,7 @@ class ResourceManager:
                         exe=str(getattr(info, "exe", "") or ""),
                         group_name=str(getattr(group, "root_name", "") or ""),
                         targets=sorted(pids),
+                        system=_under_windows(str(getattr(info, "exe", "") or "")),
                     )
                     self._states[gid] = state
                     rule = policy.match_rule(self.rules, state.name, state.exe)
@@ -1071,10 +1135,7 @@ class ResourceManager:
         if pid <= 4:
             return False
         name = str(getattr(info, "name", "") or "").lower()
-        if name in SYSTEM_NAMES:
-            return False
-        exe = str(getattr(info, "exe", "") or "")
-        if exe and _under_windows(exe):
+        if name in PROTECTED_NAMES:
             return False
         return True
 
@@ -1369,6 +1430,8 @@ class ResourceManager:
                     "app": state.name,
                     "exe": state.exe,
                     "group_name": state.group_name,
+                    "system": state.system,
+                    "protected": state.protected,
                     "targets": len(state.targets),
                     "trimmed": state.trimmed,
                     "rule_app": rule.app if rule else "",

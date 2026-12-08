@@ -279,8 +279,8 @@ class Dashboard:
         )
         style.configure(
             "Slim.Vertical.TScrollbar",
-            troughcolor=BG,
-            background="#3b434f",
+            troughcolor=CARD,
+            background="#454f5e",
             bordercolor=BG,
             lightcolor="#3b434f",
             darkcolor="#3b434f",
@@ -708,8 +708,9 @@ class Dashboard:
         canvas = tk.Canvas(page, bg=BG, highlightthickness=0, bd=0)
         vbar = self._thin_vbar(page, canvas.yview)
         canvas.configure(yscrollcommand=vbar.set)
-        canvas.pack(side="left", fill="both", expand=True)
-        # 滚动条不常驻：内容装得下就完全不占宽度，需要时才自动出现
+        # 画布始终占满整页宽度，滚动条浮在右边缘：显隐不改变内容宽度，
+        # 否则"显示→内容变窄→重新排版→又不需要→隐藏"会来回抖成死循环
+        canvas.pack(fill="both", expand=True)
         self.res_page_vbar = vbar
         body = tk.Frame(canvas, bg=BG)
         window = canvas.create_window((0, 0), window=body, anchor="nw")
@@ -736,7 +737,7 @@ class Dashboard:
         tk.Label(bar, text="资源管控", bg=BG, fg=TEXT, font=font(12, "bold")).pack(side="left")
         tk.Label(
             bar,
-            text="给任意进程/应用组设上限：CPU、内存是硬限，磁盘/GPU/网络只能降权并监测",
+            text="CPU/内存＝硬限 · 磁盘/GPU/网络＝降权监测",
             bg=BG,
             fg=MUTED,
             font=font(9),
@@ -872,6 +873,7 @@ class Dashboard:
         self.res_tree.tag_configure("idle", foreground=MUTED)
         self.res_tree.tag_configure("plain", foreground="#c9d1d9")
         self.res_tree.tag_configure("cluster", foreground="#9aa5b1")
+        self.res_tree.tag_configure("system", foreground="#7d858f")
         self.res_tree.bind("<<TreeviewSelect>>", self._on_res_select)
         self.res_tree.bind("<Configure>", self._fit_res_columns)
         self.res_tree.bind("<Configure>", lambda _e: self._toggle_res_tree_vbar(), add="+")
@@ -879,12 +881,12 @@ class Dashboard:
         scroll = self._thin_vbar(table_card, self.res_tree.yview)
         self.res_tree_vbar = scroll
         self.res_tree.configure(yscrollcommand=scroll.set)
-        # 用 grid 而不是 pack：滚动条出现/消失只挤表格宽度，不会把表格压扁
+        self._res_table_card = table_card
+        # 表格铺满整张卡片，滚动条浮在右边缘（place），显隐不再改变表格宽度
         table_card.rowconfigure(0, weight=1)
         table_card.columnconfigure(0, weight=1)
-        self.res_tree.grid(row=0, column=0, sticky="nsew", padx=(6, 0), pady=6)
-        scroll.grid(row=0, column=1, sticky="ns", pady=6)
-        scroll.grid_remove()
+        self.res_tree.grid(row=0, column=0, sticky="nsew", padx=(8, 9), pady=(7, 7))
+        scroll.place_forget()
 
         editor = self._card(tail)
         editor.pack(fill="x", pady=(8, 0))
@@ -946,7 +948,10 @@ class Dashboard:
             ("删除", self._delete_resource_rule, False, (0, 6)),
             ("保存", self._save_resource_rule, True, (0, 0)),
         ):
-            self._button(foot, text, command, accent=accent).pack(side="right", padx=pad)
+            btn = self._button(foot, text, command, accent=accent)
+            btn.pack(side="right", padx=pad)
+            if text == "保存":
+                self.res_save_btn = btn
         tk.Label(foot, text="超限动作", bg=CARD, fg=MUTED, font=font(9)).pack(side="left")
         duty = ttk.Combobox(
             foot,
@@ -1011,7 +1016,7 @@ class Dashboard:
         )
 
     def _toggle_res_page_vbar(self) -> None:
-        """整页滚动条按需显隐：装得下就藏起来，把宽度全还给内容。"""
+        """整页滚动条按需显隐：浮在画布右边缘，显隐不改内容宽度（否则会抖成死循环）。"""
         canvas = getattr(self, "res_canvas", None)
         bar = getattr(self, "res_page_vbar", None)
         if canvas is None or bar is None or not canvas.winfo_exists():
@@ -1021,13 +1026,14 @@ class Dashboard:
         except Exception:
             return
         if need and not bar.winfo_ismapped():
-            bar.pack(side="right", fill="y")
+            height = max(24, canvas.winfo_height() - 4)
+            bar.place(in_=canvas, relx=1.0, rely=0, x=-2, y=2, width=9, height=height, anchor="ne")
         elif not need and bar.winfo_ismapped():
-            bar.pack_forget()
+            bar.place_forget()
             canvas.yview_moveto(0.0)
 
     def _toggle_res_tree_vbar(self) -> None:
-        """表格滚动条按需显隐：行数装得下时不占宽度，也避免留下一条"死条"。"""
+        """表格滚动条按需显隐：浮在表格右边缘，显隐不改表格宽度。"""
         tree = getattr(self, "res_tree", None)
         bar = getattr(self, "res_tree_vbar", None)
         if tree is None or bar is None or not tree.winfo_exists():
@@ -1037,10 +1043,12 @@ class Dashboard:
         except Exception:
             return
         need = (last - first) < 0.999
+        card = getattr(self, "_res_table_card", None) or tree.master
         if need and not bar.winfo_ismapped():
-            bar.grid()
+            height = max(24, card.winfo_height() - 14)
+            bar.place(in_=card, relx=1.0, rely=0, x=-4, y=7, width=9, height=height, anchor="ne")
         elif not need and bar.winfo_ismapped():
-            bar.grid_remove()
+            bar.place_forget()
 
     def _res_on_wheel(self, event: Any) -> None:
         """只在资源页可见且内容超出可视区时才接管滚轮，避免影响其它页。"""
@@ -1143,6 +1151,65 @@ class Dashboard:
         else:
             self.res_error.pack_forget()
 
+    def _constraint_cell(self, text: str) -> str:
+        """约束列按当前列宽裁剪：先按「·」合并同侧条件，超宽才省略，绝不出横向滚动条。
+
+        完整规则在选中该行时由编辑器与详情行给出，列表里只求一眼看懂主限制。
+        """
+        text = str(text or "仅监测")
+        try:
+            width = int(self.res_tree.column("constraint", "width")) - 12
+        except Exception:
+            return text
+        if width <= 40:
+            return text
+        if self._text_px(text, 9) <= width:
+            return text
+        parts = [p.strip() for p in text.replace("MB", "M").split(" · ") if p.strip()]
+        parts = [{"后台优先": "后台"}.get(p, p) for p in parts]
+        # 先优先保留硬限（CPU/内存），再补后台与告警
+        order = {"CPU": 0, "内存": 1, "后台": 2, "GPU": 3, "连接": 4}
+        parts.sort(key=lambda p: next((v for k, v in order.items() if p.startswith(k)), 9))
+        kept: list[str] = []
+        for part in parts:
+            trial = "·".join([*kept, part])
+            if self._text_px(trial, 9) <= width:
+                kept.append(part)
+            elif not kept:
+                continue
+            else:
+                break
+        if not kept:
+            return self._ellipsize(parts[0], width)
+        joined = "·".join(kept)
+        if len(kept) < len(parts):
+            joined += " …"
+        return joined
+
+    def _text_px(self, text: str, size: int) -> int:
+        """真实字体测量（缓存一个 Font 对象），保证裁剪边界与渲染一致。"""
+        try:
+            from tkinter import font as tkfont
+            key = ("cell", size)
+            cache = getattr(self, "_font_cache", None)
+            if cache is None:
+                cache = self._font_cache = {}
+            probe = cache.get(key)
+            if probe is None:
+                probe = tkfont.Font(family=FAMILY, size=size)
+                cache[key] = probe
+            return probe.measure(text)
+        except Exception:
+            return sum(int(size * (1.28 if ord(ch) > 0x2E80 else 0.64)) for ch in text)
+
+    def _ellipsize(self, text: str, width: int) -> str:
+        out = ""
+        for ch in text:
+            if self._text_px(out + ch + "…", 9) > width:
+                break
+            out += ch
+        return (out + "…") if out else text[:1]
+
     def _fit_res_columns(self, _event: Any = None) -> None:
         """列宽按可视宽度自适应，永远不出现横向滚动条：窄窗口先缩数值列，再隐藏 GPU 列。"""
         if not hasattr(self, "res_tree"):
@@ -1158,13 +1225,17 @@ class Dashboard:
         )
         avail = width - 8
         if show_gpu:
-            fixed = {"pid": 56, "cpu": 54, "mem": 68, "disk": 68, "gpu": 46}
+            fixed = {"pid": 66, "cpu": 52, "mem": 66, "disk": 66, "gpu": 56}
         else:
-            fixed = {"pid": 56, "cpu": 54, "mem": 68, "disk": 68}
-        constraint = max(120, int(avail * (0.22 if show_gpu else 0.26)))
+            fixed = {"pid": 66, "cpu": 52, "mem": 66, "disk": 66}
+        constraint = min(220, max(176, int(avail * (0.26 if show_gpu else 0.30))))
         target = max(140, avail - sum(fixed.values()) - constraint)
         for key, value in (*fixed.items(), ("constraint", constraint), ("target", target)):
             self.res_tree.column(key, width=value, stretch=key in ("target", "constraint"))
+        # 列宽变了，约束列的裁剪长度也得跟着重算，否则窄窗口会白省略半个词
+        if abs(constraint - getattr(self, "_res_last_constraint", 0)) >= 6:
+            self._res_last_constraint = constraint
+            self.root.after_idle(self._refresh_resource_page)
 
     def _res_field(
         self, parent: tk.Widget, row: int, col: int, label: str, var: tk.StringVar, width: int
@@ -1321,6 +1392,8 @@ class Dashboard:
                 tags = ("warn",)
             elif row.get("idle"):
                 tags = ("idle",)
+            elif row.get("system"):
+                tags = ("system",)
             elif not row.get("rule_app") and kind == "cluster":
                 tags = ("cluster",)
             elif not row.get("rule_app"):
@@ -1331,15 +1404,27 @@ class Dashboard:
             if kind == "group":
                 label = f"▣ {row.get('app') or ''}  ({row.get('members') or 0})"
             elif kind == "cluster":
-                # 组内同名子簇：缩进 + 归属，一眼看出它属于哪个应用
+                # 组内同名子簇：按任务管理器的样子平铺成一行，后缀标明它属于哪个应用
                 owner = row.get("group_name") or ""
-                label = f"   ↳ {row.get('app') or ''} ×{count}"
+                label = f"{row.get('app') or ''} ×{count}"
                 if owner:
-                    label += f"  · {owner}"
+                    label += f"  · 属 {owner}"
             elif kind == "rule":
                 label = f"· {row.get('app') or ''}（未在运行）"
             else:
                 label = f"{row.get('app') or ''}" + (f"  ×{count}" if count > 1 else "")
+            if row.get("system") and not row.get("idle"):
+                label += "  · 系统"
+            if row.get("protected"):
+                label += "（只读）"
+            # 名称列放不下时先砍"属 X"后缀，保住进程名本体（完整归属在下方详情行）
+            try:
+                room = int(self.res_tree.column("target", "width")) - 14
+            except Exception:
+                room = 0
+            if room > 60 and self._text_px(label, 9) > room:
+                base = label.split("  · 属 ")[0]
+                label = base if self._text_px(base, 9) <= room else base
             if kind in ("proc", "cluster") and count > 1:
                 pid_text = f"{count} 个"
             else:
@@ -1351,7 +1436,7 @@ class Dashboard:
                 fmt_mem(row.get("mem_mb")) if not row.get("idle") else "—",
                 fmt_disk(row.get("disk_bps")) if not row.get("idle") else "—",
                 fmt_cpu(row.get("gpu")) if not row.get("idle") and state.get("gpu_wanted") else "—",
-                row.get("constraint") or "仅监测",
+                self._constraint_cell(row.get("constraint") or "仅监测"),
             )
             if rebuild:
                 iid = self.res_tree.insert("", "end", tags=tags, values=values)
@@ -1525,6 +1610,10 @@ class Dashboard:
         app = self.res_app_var.get().strip()
         if not app:
             self._res_error("应用名不能为空，例如 chrome.exe 或 hexin*")
+            return
+        row = getattr(self, "_res_selected_row", {}) or {}
+        if row.get("protected"):
+            self._res_error("系统关键进程（lsass、winlogon、dwm 等）只读，不能设上限")
             return
         try:
             cpu = float(self.res_cpu_var.get().strip() or "0")
@@ -2339,6 +2428,10 @@ def main(argv: list[str] | None = None) -> int:
 
 if __name__ == "__main__":  # pragma: no cover
     raise SystemExit(main())
+
+
+
+
 
 
 

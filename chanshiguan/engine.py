@@ -406,6 +406,8 @@ class Engine:
                 member = group.members.get(info.pid) if group else None
                 if member is not None and abs(member.create_time - info.create_time) <= 1.0:
                     member.last_seen = now
+                    if self._should_promote(info, group, snapshot, visible):
+                        self._promote_subapp(info, group, snapshot, now)
                     continue
                 if group is not None and group.status != GROUP_CLOSED:
                     self.pid_index.pop(info.pid, None)
@@ -491,6 +493,78 @@ class Engine:
     def _bump_epoch(self) -> None:
         """组结构变化：所有"判定失败"的结论作废，下一轮重新尝试归属。"""
         self._group_epoch += 1
+
+    # ------------------------------------------------------- 子应用独立成组
+
+    def _should_promote(
+        self,
+        info: ProcessInfo,
+        group: Group,
+        snapshot: dict[int, ProcessInfo],
+        visible: set[int] | None,
+    ) -> bool:
+        """判断一个已在组里的进程要不要"升"成独立应用组。
+
+        任务管理器把微信的小程序宿主 WeChatAppEx(12) 和主程序 Weixin(5) 列成两个
+        应用，而 Chrome 的渲染进程（映像同名 chrome.exe 且无自己的顶层窗口）仍算在
+        Chrome 里。所以判据是两条同时成立：①自己拥有可见顶层窗口；②映像名与父进程不同。
+        """
+        if visible is None or info.pid not in visible:
+            return False
+        if group is None or group.status == GROUP_CLOSED or group.root_pid == info.pid:
+            return False
+        parent = snapshot.get(info.ppid)
+        if parent is None:
+            return False
+        return str(info.name).lower() != str(parent.name).lower()
+
+    def _promote_subapp(
+        self,
+        info: ProcessInfo,
+        old_group: Group,
+        snapshot: dict[int, ProcessInfo],
+        now: float,
+    ) -> None:
+        old_gid = old_group.gid
+        old_group.members.pop(info.pid, None)
+        self.pid_index.pop(info.pid, None)
+        if self.resources is not None:
+            self.resources.on_member_left(old_gid, info.pid)
+        self._create_group(info, now)
+        new_gid = self.pid_index.get(info.pid)
+        new_group = self.groups.get(new_gid) if new_gid is not None else None
+        if new_group is None:
+            return
+        # 它的子孙本来就属于这个子应用，一并迁过去，别让父子被拆在两个组里
+        moved = 0
+        for other in list(old_group.members.values()):
+            ancestor = other.pid
+            for _hop in range(64):
+                parent = snapshot.get(ancestor)
+                if parent is None:
+                    break
+                ancestor = parent.ppid
+                if ancestor == info.pid:
+                    old_group.members.pop(other.pid, None)
+                    self.pid_index[other.pid] = new_gid
+                    other.basis = "subapp"
+                    new_group.members[other.pid] = other
+                    if self.resources is not None:
+                        self.resources.on_member_left(old_gid, other.pid)
+                        self.resources.on_member(new_group, other.pid)
+                    moved += 1
+                    break
+        self.log(
+            "group_subapp",
+            gid=new_gid,
+            pid=info.pid,
+            name=info.name,
+            path=info.effective_path or info.exe,
+            basis="subapp",
+            result="promoted",
+            detail=f"从 gid={old_gid} 独立成组，带过去 {moved} 个进程",
+        )
+        self._bump_epoch()
 
     def _try_join_by_tree(
         self,
