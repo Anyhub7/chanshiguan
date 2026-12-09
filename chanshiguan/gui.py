@@ -47,6 +47,8 @@ ACCENT = "#4ade80"
 ACCENT_DIM = "#132a1c"
 WARN = "#fbbf24"
 ERROR = "#f87171"
+BLUE = "#60a5fa"
+PURPLE = "#a78bfa"
 
 FAMILY = "Microsoft YaHei UI"
 
@@ -147,6 +149,11 @@ class Dashboard:
         self.paused = False
         self._quitting = False
         self._cleaned = 0
+        self._reclaimed_mb = 0.0
+        self._recent_actions: list[tuple[float, str, str]] = []
+        self._groups_state: list[dict[str, Any]] = []
+        self._res_rows: list[dict[str, Any]] = []
+        self._res_state: dict[str, Any] = {}
         self._groups_seen = 0
         self._last_trim = time.time()
         self._last_reclaim = time.time()
@@ -160,7 +167,7 @@ class Dashboard:
         self.root.title("铲屎官 · 进程监护")
         self.root.configure(bg=BG)
         self.root.geometry(self._center(1040, 700))
-        self.root.minsize(880, 600)
+        self.root.minsize(680, 430)
         self._apply_icon()
         self._apply_ttk_style()
 
@@ -327,16 +334,17 @@ class Dashboard:
 
         self.pages: dict[str, tk.Frame] = {}
         # 进程视图已并入资源管控：一张表同时看读数、归属和上限，少一个页面少一次刷新
-        for key in ("log", "resource", "config", "about"):
+        for key in ("dash", "log", "resource", "config", "about"):
             frame = tk.Frame(self.content, bg=BG)
             frame.place(relx=0, rely=0, relwidth=1, relheight=1)
             self.pages[key] = frame
 
+        self._build_dashboard_page(self.pages["dash"])
         self._build_log_page(self.pages["log"])
         self._build_resource_page(self.pages["resource"])
         self._build_config_page(self.pages["config"])
         self._build_about_page(self.pages["about"])
-        self._nav("log")
+        self._nav("dash")
 
     def _build_header(self) -> None:
         header = tk.Frame(self.root, bg=BG)
@@ -420,6 +428,7 @@ class Dashboard:
         nav.pack(fill="x")
         self.nav_buttons: dict[str, tk.Button] = {}
         for key, label in (
+            ("dash", "今日看盘"),
             ("log", "工作日志"),
             ("resource", "进程与资源"),
             ("config", "功能配置"),
@@ -476,6 +485,603 @@ class Dashboard:
             self._layout_resource_body()
 
     # ---------------------------------------------------------------- 日志页
+
+    # ---------------------------------------------------------------- 今日看盘
+
+    def _build_dashboard_page(self, page: tk.Frame) -> None:
+        """启动默认页：先回答"它在替我做啥"，再让用户决定要不要管更多。
+
+        整页放进竖向滚动容器：窗口压到 760×520 也能一路滚到底，
+        宽度不够时 KPI 自动从 4 列降到 2 列/1 列，字号与说明同步收小。
+        """
+        canvas = tk.Canvas(page, bg=BG, highlightthickness=0, bd=0)
+        vbar = self._thin_vbar(page, canvas.yview)
+        canvas.configure(yscrollcommand=vbar.set)
+        canvas.pack(fill="both", expand=True)
+        self.dash_canvas = canvas
+        self.dash_vbar = vbar
+
+        body = tk.Frame(canvas, bg=BG)
+        self.dash_body = body
+        self.dash_window = canvas.create_window((0, 0), window=body, anchor="nw")
+
+        def _sync_region(_event: Any = None) -> None:
+            canvas.configure(scrollregion=canvas.bbox("all"))
+            self._toggle_dash_vbar()
+
+        body.bind("<Configure>", _sync_region)
+        canvas.bind("<Configure>", self._on_dash_resize)
+        canvas.bind_all("<MouseWheel>", self._dash_on_wheel, add="+")
+        self._bind_dash_wheel(canvas)
+
+        head = tk.Frame(body, bg=BG)
+        head.pack(fill="x", pady=(0, 10))
+        title_box = tk.Frame(head, bg=BG)
+        title_box.pack(side="left")
+        tk.Label(title_box, text="今日看盘", bg=BG, fg=TEXT, font=font(12, "bold")).pack(
+            anchor="w"
+        )
+        self.dash_sub = tk.Label(
+            title_box, text="", bg=BG, fg=MUTED, font=font(9)
+        )
+        self.dash_sub.pack(anchor="w", pady=(3, 0))
+        self.dash_refresh_label = tk.Label(
+            head, text="每秒自动刷新", bg=CARD2, fg=MUTED, font=font(8), padx=10, pady=4
+        )
+        self.dash_refresh_label.pack(side="right")
+
+        # ---- 四个结论型数字
+        kpi_frame = tk.Frame(body, bg=BG)
+        self.dash_kpi_frame = kpi_frame
+        kpi_frame.pack(fill="x")
+        self.dash_kpi: list[dict[str, Any]] = []
+        specs = (
+            ("正在监护", "0", "个应用 · 0 个进程", "", ACCENT),
+            ("本次运行清掉残留", "0", "个进程", "", BLUE),
+            ("本次运行腾出内存", "0", "MB", "", WARN),
+            ("受控规则", "0", "条", "", PURPLE),
+        )
+        for label, num, unit, note, color in specs:
+            card = self._card(kpi_frame)
+            accent_bar = tk.Frame(card, bg=color, width=3, bd=0)
+            accent_bar.place(x=0, y=0, relheight=1.0)
+            inner = tk.Frame(card, bg=CARD)
+            inner.pack(fill="both", expand=True, padx=13, pady=10)
+            tk.Label(inner, text=label, bg=CARD, fg=MUTED, font=font(9)).pack(anchor="w")
+            num_row = tk.Frame(inner, bg=CARD)
+            num_row.pack(anchor="w", pady=(4, 0))
+            num_label = tk.Label(num_row, text=num, bg=CARD, fg=TEXT, font=font(22, "bold"))
+            num_label.pack(side="left")
+            unit_label = tk.Label(num_row, text=unit, bg=CARD, fg=MUTED, font=font(9))
+            unit_label.pack(side="left", padx=(5, 0))
+            note_label = tk.Label(inner, text=note, bg=CARD, fg="#6f7a8c", font=font(8))
+            note_label.pack(anchor="w", pady=(4, 0))
+            self.dash_kpi.append(
+                {
+                    "card": card,
+                    "num": num_label,
+                    "unit": unit_label,
+                    "note": note_label,
+                    "color": color,
+                }
+            )
+
+        # ---- 内存水位 + 最近动作
+        mid = tk.Frame(body, bg=BG)
+        self.dash_mid = mid
+        mid.pack(fill="x", pady=(10, 10))
+
+        mem_card = self._card(mid)
+        self.dash_mem_card = mem_card
+        tk.Label(mem_card, text="系统内存水位", bg=CARD, fg=TEXT, font=font(10, "bold")).pack(
+            anchor="w", padx=14, pady=(12, 0)
+        )
+        self.dash_mem_total = tk.Label(mem_card, text="", bg=CARD, fg=MUTED, font=font(8))
+        self.dash_mem_total.place(relx=1.0, x=-14, y=14, anchor="ne")
+        big_row = tk.Frame(mem_card, bg=CARD)
+        big_row.pack(fill="x", padx=14, pady=(6, 0))
+        self.dash_mem_big = tk.Label(
+            big_row, text="0.0", bg=CARD, fg=ACCENT, font=font(20, "bold")
+        )
+        self.dash_mem_big.pack(side="left")
+        self.dash_mem_big_unit = tk.Label(big_row, text="GB 可用", bg=CARD, fg=MUTED, font=font(9))
+        self.dash_mem_big_unit.pack(side="left", padx=(5, 0))
+        self.dash_mem_detail = tk.Label(big_row, text="", bg=CARD, fg=MUTED, font=font(8), justify="right")
+        self.dash_mem_detail.pack(side="right")
+
+        self.dash_mem_bar = tk.Canvas(
+            mem_card, bg=CARD, height=14, highlightthickness=0, bd=0
+        )
+        self.dash_mem_bar.pack(fill="x", padx=14, pady=(10, 0))
+        self.dash_mem_bar.bind("<Configure>", lambda _e: self._draw_dash_mem_bar())
+        self.dash_mem_legend = tk.Frame(mem_card, bg=CARD)
+        self.dash_mem_legend.pack(fill="x", padx=14, pady=(8, 0))
+        legend_items = (("已用", "#4a5568"), ("可用", "#2f3a48"))
+        self.dash_legend_labels: list[tk.Label] = []
+        for text, color in legend_items:
+            item = tk.Frame(self.dash_mem_legend, bg=CARD)
+            item.pack(side="left", padx=(0, 14))
+            tk.Frame(item, bg=color, width=8, height=8).pack(side="left", pady=2)
+            lab = tk.Label(item, text=text, bg=CARD, fg=MUTED, font=font(8))
+            lab.pack(side="left", padx=(4, 0))
+            self.dash_legend_labels.append(lab)
+        self.dash_mem_hint = tk.Label(
+            mem_card,
+            text="待机缓存可用「腾内存」转为可用；前台窗口的进程不会被回收",
+            bg=CARD,
+            fg="#6f7a8c",
+            font=font(8),
+            justify="left",
+        )
+        self.dash_mem_hint.pack(anchor="w", padx=14, pady=(8, 0))
+        self.dash_mem_extra = tk.Label(
+            mem_card, text="", bg=CARD, fg="#6f7a8c", font=font(8), justify="left"
+        )
+        self.dash_mem_extra.pack(anchor="w", padx=14, pady=(4, 12))
+
+        tl_card = self._card(mid)
+        self.dash_tl_card = tl_card
+        tk.Label(tl_card, text="最近动作", bg=CARD, fg=TEXT, font=font(10, "bold")).pack(
+            anchor="w", padx=14, pady=(12, 4)
+        )
+        self.dash_tl_rows: list[dict[str, Any]] = []
+        for _ in range(5):
+            row = tk.Frame(tl_card, bg=CARD)
+            time_label = tk.Label(row, text="", bg=CARD, fg="#5f6a7c", font=font(8), width=6, anchor="w")
+            time_label.pack(side="left")
+            dot = tk.Label(row, text="●", bg=CARD, fg=MUTED, font=font(8))
+            dot.pack(side="left", padx=(0, 6))
+            text_label = tk.Label(row, text="", bg=CARD, fg="#c9d0dc", font=font(8), anchor="w", justify="left")
+            text_label.pack(side="left", fill="x", expand=True)
+            self.dash_tl_rows.append({"frame": row, "time": time_label, "dot": dot, "text": text_label})
+        self.dash_tl_hint = tk.Label(
+            tl_card, text="点条目可到工作日志看详情", bg=CARD, fg="#6f7a8c", font=font(8)
+        )
+        self.dash_tl_hint.pack(anchor="w", padx=14, pady=(6, 12))
+
+        # ---- 受控清单
+        ctrl_card = self._card(body)
+        ctrl_card.pack(fill="x", pady=(10, 0))
+        self.dash_ctrl_card = ctrl_card
+        ctrl_head = tk.Frame(ctrl_card, bg=CARD)
+        ctrl_head.pack(fill="x", padx=14, pady=(12, 0))
+        tk.Label(ctrl_head, text="受控清单", bg=CARD, fg=TEXT, font=font(10, "bold")).pack(side="left")
+        self.dash_ctrl_hint = tk.Label(
+            ctrl_head, text="实测 vs 上限", bg=CARD, fg=MUTED, font=font(8)
+        )
+        self.dash_ctrl_hint.pack(side="right")
+
+        header = tk.Frame(ctrl_card, bg=CARD)
+        self.dash_ctrl_header = header
+        header.pack(fill="x", padx=14, pady=(8, 0))
+        self.dash_ctrl_head_name = tk.Label(
+            header, text="程序", bg=CARD, fg="#6f7a8c", font=font(8), anchor="w", width=24
+        )
+        self.dash_ctrl_head_name.pack(side="left")
+        self.dash_ctrl_head_count = tk.Label(
+            header, text="实例", bg=CARD, fg="#6f7a8c", font=font(8), anchor="w", width=4
+        )
+        self.dash_ctrl_head_count.pack(side="left", padx=(0, 8))
+        self.dash_ctrl_head_value = tk.Label(
+            header, text="实测 / 上限", bg=CARD, fg="#6f7a8c", font=font(8), anchor="w", width=14
+        )
+        self.dash_ctrl_head_value.pack(side="left")
+        self.dash_ctrl_bar_head = tk.Label(
+            header, text="占用", bg=CARD, fg="#6f7a8c", font=font(8), anchor="w"
+        )
+        self.dash_ctrl_bar_head.pack(side="left", fill="x", expand=True, padx=(10, 10))
+        self.dash_ctrl_head_state = tk.Label(
+            header, text="状态", bg=CARD, fg="#6f7a8c", font=font(8), anchor="w", width=7
+        )
+        self.dash_ctrl_head_state.pack(side="right")
+
+        self.dash_ctrl_rows: list[dict[str, Any]] = []
+        for _ in range(4):
+            row = tk.Frame(ctrl_card, bg=CARD)
+            state = tk.Label(row, text="", bg=CARD, fg=MUTED, font=font(8), padx=7, pady=2)
+            state.pack(side="right")
+            name = tk.Label(row, text="", bg=CARD, fg=TEXT, font=font(9), anchor="w", width=24)
+            name.pack(side="left")
+            count = tk.Label(row, text="", bg=CARD, fg=MUTED, font=font(8), anchor="w", width=4)
+            count.pack(side="left", padx=(0, 8))
+            value = tk.Label(row, text="", bg=CARD, fg="#aab4c6", font=font(8), anchor="w", width=14)
+            value.pack(side="left")
+            bar = tk.Canvas(row, bg=CARD, height=8, highlightthickness=0, bd=0)
+            bar.pack(side="left", fill="x", expand=True, padx=(10, 10))
+            self.dash_ctrl_rows.append(
+                {"frame": row, "name": name, "count": count, "value": value, "bar": bar, "state": state}
+            )
+        self.dash_ctrl_more = tk.Label(
+            ctrl_card, text="", bg=CARD, fg="#6f7a8c", font=font(8), anchor="w"
+        )
+        self.dash_ctrl_more.pack(fill="x", padx=14, pady=(8, 12))
+
+        # ---- 底部动作
+        actions = tk.Frame(
+            body, bg=CARD, highlightbackground=BORDER, highlightthickness=1, bd=0
+        )
+        self.dash_actions = actions
+        actions.pack(fill="x", pady=(10, 4))
+        self.dash_reclaim_btn = self._button(actions, "腾内存", self._reclaim_memory, accent=True)
+        self.dash_reclaim_btn.pack(side="left", padx=10, pady=9)
+        self.dash_release_btn = self._button(actions, "一键解除全部限制", self._release_all_limits)
+        self.dash_release_btn.pack(side="left", pady=9)
+        self.dash_switch_label = tk.Label(
+            actions, text="资源管控 ● 已开启", bg=CARD, fg=MUTED, font=font(8), cursor="hand2"
+        )
+        self.dash_switch_label.pack(side="right", padx=12)
+        self.dash_switch_label.bind("<Button-1>", lambda _e: self._toggle_resource_control())
+
+        self._bind_dash_wheel(body)
+        self._dash_cols = 0
+        self._dash_compact = None
+        self._dash_visible_rows = 0
+        self._drain_dash_queue = None
+
+    # ---------------------------------------------------------------- 今日看盘：自适应
+
+    def _toggle_dash_vbar(self) -> None:
+        canvas = getattr(self, "dash_canvas", None)
+        bar = getattr(self, "dash_vbar", None)
+        if canvas is None or bar is None or not canvas.winfo_exists():
+            return
+        try:
+            need = self.dash_body.winfo_height() > canvas.winfo_height() + 2
+        except Exception:
+            return
+        if need and not bar.winfo_ismapped():
+            height = max(24, canvas.winfo_height() - 4)
+            bar.place(in_=canvas, relx=1.0, rely=0, x=-1, y=2, width=7, height=height, anchor="ne")
+        elif not need and bar.winfo_ismapped():
+            bar.place_forget()
+            canvas.yview_moveto(0.0)
+
+    def _bind_dash_wheel(self, widget: Any) -> None:
+        """Tk 的 bind_all 在部分 Windows 主题下收不到子控件上的滚轮，
+        这里给看盘页每个子控件直接绑一份，保证鼠标停在卡片/文字上也能滚。"""
+        try:
+            widget.bind("<MouseWheel>", self._dash_on_wheel, add="+")
+        except Exception:
+            pass
+        for child in widget.winfo_children():
+            self._bind_dash_wheel(child)
+
+    def _dash_on_wheel(self, event: Any) -> None:
+        canvas = getattr(self, "dash_canvas", None)
+        if canvas is None or not canvas.winfo_exists():
+            return
+        if getattr(self, "current_page", "") != "dash":
+            return
+        try:
+            if not canvas.winfo_viewable():
+                return
+        except Exception:
+            return
+        if self.dash_body.winfo_height() <= canvas.winfo_height():
+            return
+        canvas.yview_scroll(-1 * int(event.delta / 120), "units")
+
+    def _on_dash_resize(self, event: Any) -> None:
+        canvas = self.dash_canvas
+        canvas.itemconfigure(self.dash_window, width=max(1, event.width - 10))
+        self._layout_dashboard(event.width, event.height)
+        self.dash_body.update_idletasks()
+        canvas.configure(scrollregion=canvas.bbox("all"))
+        self._toggle_dash_vbar()
+
+    def _layout_dashboard(self, width: int, height: int) -> None:
+        """按宽度/高度重排：列数、字号、可见行数一起收，绝不让文字互相压住。"""
+        if width <= 1:
+            return
+        cols = 4 if width >= 880 else (2 if width >= 468 else 1)
+        compact = cols < 4
+        tiny = cols == 1
+        for idx in range(4):
+            self.dash_kpi_frame.grid_columnconfigure(idx, weight=1 if idx < cols else 0)
+        for idx, item in enumerate(self.dash_kpi):
+            item["card"].grid(
+                row=idx // cols, column=idx % cols, sticky="nsew", padx=3, pady=3
+            )
+            item["num"].configure(font=font(18 if compact else 22, "bold"))
+            if tiny:
+                item["note"].configure(wraplength=max(120, width - 40))
+            else:
+                item["note"].configure(wraplength=max(120, width // cols - 60))
+
+        # 中间两栏：宽度够就并排，不够就上下摞
+        side_by_side = width >= 820
+        if side_by_side:
+            self.dash_mem_card.grid(row=0, column=0, sticky="nsew", padx=(0, 5))
+            self.dash_tl_card.grid(row=0, column=1, sticky="nsew", padx=(5, 0))
+            self.dash_mid.grid_columnconfigure(0, weight=4)
+            self.dash_mid.grid_columnconfigure(1, weight=3)
+            self.dash_mid.grid_rowconfigure(0, weight=1)
+        else:
+            self.dash_mem_card.grid(row=0, column=0, sticky="nsew")
+            self.dash_tl_card.grid(row=1, column=0, sticky="nsew", pady=(8, 0))
+            self.dash_mid.grid_columnconfigure(0, weight=1)
+            self.dash_mid.grid_columnconfigure(1, weight=0)
+
+        # 可见行数跟着高度走：矮窗口少显示几行，其余靠滚动补齐
+        tl_rows = 5 if height >= 700 else (4 if height >= 600 else 3)
+        for idx, row in enumerate(self.dash_tl_rows):
+            if idx < tl_rows:
+                row["frame"].pack(fill="x", padx=14, pady=3)
+            else:
+                row["frame"].pack_forget()
+        # 名字列跟着窗口收，窄窗口别让名字把数值挤出去
+        name_width = 24 if width >= 880 else (20 if width >= 620 else 17)
+        self.dash_ctrl_head_name.configure(width=name_width)
+        for row in self.dash_ctrl_rows:
+            row["name"].configure(width=name_width)
+
+        ctrl_rows = 4 if height >= 660 else 3
+        for idx, row in enumerate(self.dash_ctrl_rows):
+            if idx < ctrl_rows:
+                row["frame"].pack(fill="x", padx=14, pady=5)
+            else:
+                row["frame"].pack_forget()
+        self.dash_ctrl_visible_rows = ctrl_rows
+
+        # 窄窗口先收起进度条与"实例"列，保住名字和上限这两条关键信息
+        show_bar = width >= 700
+        for row in self.dash_ctrl_rows:
+            if show_bar:
+                row["count"].pack(side="left", padx=(0, 8))
+                row["bar"].pack(side="left", fill="x", expand=True, padx=(10, 10))
+            else:
+                row["count"].pack_forget()
+                row["bar"].pack_forget()
+        if show_bar:
+            self.dash_ctrl_head_count.pack(side="left", padx=(0, 8))
+            self.dash_ctrl_head_value.pack(side="left")
+            self.dash_ctrl_bar_head.pack(side="left", fill="x", expand=True, padx=(10, 10))
+            self.dash_ctrl_bar_head.configure(text="占用")
+        else:
+            self.dash_ctrl_head_count.pack_forget()
+            self.dash_ctrl_head_value.pack_forget()
+            self.dash_ctrl_bar_head.configure(text="实测 / 上限")
+
+        if width < 620:
+            self.dash_reclaim_btn.pack_forget()
+            self.dash_release_btn.pack_forget()
+            self.dash_switch_label.pack_forget()
+            self.dash_reclaim_btn.pack(side="top", anchor="w", padx=10, pady=(9, 4))
+            self.dash_release_btn.pack(side="top", anchor="w", padx=10, pady=(0, 9))
+            self.dash_switch_label.pack(side="top", anchor="w", padx=10, pady=(0, 9))
+        else:
+            self.dash_reclaim_btn.pack_forget()
+            self.dash_release_btn.pack_forget()
+            self.dash_switch_label.pack_forget()
+            self.dash_reclaim_btn.pack(side="left", padx=10, pady=9)
+            self.dash_release_btn.pack(side="left", pady=9)
+            self.dash_switch_label.pack(side="right", padx=12)
+
+        self.dash_ctrl_hint.configure(text="实测 vs 上限 · 点行看进程页" if width >= 700 else "实测 / 上限")
+        self._dash_cols = cols
+        self._dash_compact = compact
+        self._dash_visible_rows = tl_rows
+        self._draw_dash_mem_bar()
+        self._refresh_dashboard()
+
+    def _draw_dash_mem_bar(self) -> None:
+        bar = getattr(self, "dash_mem_bar", None)
+        if bar is None:
+            return
+        width = bar.winfo_width()
+        height = bar.winfo_height()
+        if width <= 4:
+            return
+        bar.delete("all")
+        total = max(1.0, float(getattr(self, "_mem_total_mb", 1024.0)))
+        used = float(getattr(self, "_mem_used_mb", 0.0))
+        standby = float(getattr(self, "_mem_standby_mb", 0.0))
+        used_ratio = min(1.0, max(0.0, used / total))
+        standby_ratio = min(1.0 - used_ratio, max(0.0, standby / total))
+        r = 4
+        bar.create_rectangle(0, 0, width, height, fill="#2f3a48", outline="")
+        x_used = int(width * used_ratio)
+        if x_used > 0:
+            bar.create_rectangle(0, 0, x_used, height, fill="#4a5568", outline="")
+        if standby_ratio > 0:
+            x_st = min(width, x_used + int(width * standby_ratio))
+            bar.create_rectangle(x_used, 0, x_st, height, fill=WARN, outline="")
+
+    def _refresh_dashboard(self) -> None:
+        if not hasattr(self, "dash_kpi"):
+            return
+        apps = 0
+        members = 0
+        try:
+            if self.engine is not None:
+                apps = int(self.engine.active_group_count())
+                members = sum(len(g.get("members") or []) for g in self._groups_state)
+        except Exception:
+            apps = members = 0
+        self.dash_kpi[0]["num"].configure(text=str(apps))
+        self.dash_kpi[0]["unit"].configure(text=f"个应用 · {members} 个进程")
+        self.dash_kpi[0]["note"].configure(
+            text=(
+                "、".join(
+                    (g.get("root_name") or "").rsplit(".exe", 1)[0]
+                    for g in self._groups_state[:2]
+                    if g.get("root_name")
+                )
+
+            ) or "还没有应用进入监护"
+        )
+        self.dash_kpi[1]["num"].configure(text=str(self._cleaned))
+        self.dash_kpi[1]["unit"].configure(text="个进程")
+        self.dash_kpi[1]["note"].configure(text="关掉主程序后顺手收走的辅助进程")
+
+        reclaimed = float(getattr(self, "_reclaimed_mb", 0.0))
+        if reclaimed >= 1024:
+            self.dash_kpi[2]["num"].configure(text=f"{reclaimed / 1024:.1f}")
+            self.dash_kpi[2]["unit"].configure(text="GB")
+        else:
+            self.dash_kpi[2]["num"].configure(text=f"{reclaimed:.0f}")
+            self.dash_kpi[2]["unit"].configure(text="MB")
+        self.dash_kpi[2]["note"].configure(
+            text="工作集回收 + 待机缓存" if reclaimed else "点「腾内存」试一下"
+        )
+
+        rules_on = sum(1 for r in self.cfg.resource_rules if r.enabled)
+        warnings = int(self._res_state.get("warnings") or 0)
+        self.dash_kpi[3]["num"].configure(text=str(rules_on))
+        if rules_on == 0:
+            self.dash_kpi[3]["unit"].configure(text="条")
+        elif warnings:
+            self.dash_kpi[3]["unit"].configure(text=f"条 · {warnings} 条超阈值")
+        else:
+            self.dash_kpi[3]["unit"].configure(text="条 · 全部生效")
+        self.dash_kpi[3]["note"].configure(
+            text=(
+                f"{self.cfg.resource_rules[0].app}"
+                + (f" 等 {rules_on} 条" if rules_on > 1 else "")
+            ) if rules_on else "还没建规则"
+        )
+
+        # 内存水位
+        try:
+            import psutil
+
+            mem = psutil.virtual_memory()
+            total_mb = mem.total / 1048576.0
+            avail_mb = mem.available / 1048576.0
+            used_mb = max(0.0, total_mb - avail_mb)
+        except Exception:
+            total_mb, avail_mb, used_mb = 0.0, 0.0, 0.0
+        standby_mb = float(getattr(self, "_mem_standby_mb", 0.0))
+        self._mem_total_mb, self._mem_used_mb, self._mem_avail_mb = total_mb, used_mb, avail_mb
+        self.dash_mem_big.configure(text=f"{avail_mb / 1024:.1f}")
+        self.dash_mem_total.configure(text=f"{total_mb / 1024:.1f} GB 总量")
+        pct = int(avail_mb / total_mb * 100) if total_mb else 0
+        self.dash_mem_detail.configure(
+            text=f"已用 {used_mb / 1024:.1f} GB（{100 - pct}%）" + (f"\n待机缓存 {standby_mb:.0f} MB 可腾" if standby_mb else "")
+        )
+        if len(self.dash_legend_labels) >= 2:
+            self.dash_legend_labels[0].configure(text=f"已用 {used_mb / 1024:.1f}GB")
+            self.dash_legend_labels[1].configure(text=f"可用 {avail_mb / 1024:.1f}GB")
+        reclaim = float(getattr(self, "_reclaimed_mb", 0.0))
+        head_line = (
+            f"本次运行已腾出 {reclaim:.0f} MB" if reclaim
+            else "本次运行还没腾过；内存紧张时点下面「腾内存」"
+        )
+        self.dash_mem_extra.configure(
+            text=head_line + "\n点「进程与资源」按占用排序，把大内存户逐个限住"
+        )
+        self._draw_dash_mem_bar()
+
+        # 最近动作：只留"值得看"的，成员进出的碎碎念归到工作日志
+        skip_words = ("新增关联进程", "已自行退出", "已归档", "已收进托盘")
+        interesting = [
+            a for a in self._recent_actions
+            if a[2] != "muted" and not any(w in a[1] for w in skip_words)
+        ]
+        # 换行宽度按卡片真实宽度算（窗口刚变过时宽度才 1，下一轮刷新自动补上）
+        try:
+            tl_wrap = max(120, self.dash_tl_card.winfo_width() - 92)
+            mem_wrap = max(150, self.dash_mem_card.winfo_width() - 40)
+            if tl_wrap != getattr(self, "_dash_tl_wrap", 0):
+                self._dash_tl_wrap = tl_wrap
+                for item in self.dash_tl_rows:
+                    item["text"].configure(wraplength=tl_wrap)
+            if mem_wrap != getattr(self, "_dash_mem_wrap", 0):
+                self._dash_mem_wrap = mem_wrap
+                for widget in ("dash_mem_hint", "dash_mem_extra", "dash_mem_detail"):
+                    target = getattr(self, widget, None)
+                    if target is not None:
+                        target.configure(wraplength=mem_wrap)
+        except Exception:
+            pass
+
+        recent = list(reversed(interesting[-4:]))
+        for idx, row in enumerate(self.dash_tl_rows):
+            if idx < len(recent):
+                ts, text, level = recent[idx]
+                row["frame"].pack(fill="x", padx=14, pady=3)
+                row["time"].configure(text=time.strftime("%H:%M", time.localtime(ts)))
+                row["dot"].configure(fg=LEVELS.get(level, MUTED))
+                shown_text = text.replace("施加资源限制：", "限 ").replace(" · 后台优先", "")
+                shown_text = shown_text if len(shown_text) <= 30 else shown_text[:29] + "…"
+                row["text"].configure(text=shown_text)
+            elif row["frame"].winfo_manager():
+                row["frame"].pack_forget()
+        self.dash_tl_hint.configure(
+            text="点条目可到工作日志看详情" if recent else "今天还没需要我出手，一切正常"
+        )
+
+        # 受控清单
+        self._refresh_dash_controls()
+
+        enabled = bool(self.cfg.resource_control_enabled)
+        self.dash_switch_label.configure(
+            text=f"资源管控 ● {'已开启' if enabled else '已关闭'}",
+            fg=ACCENT if enabled else WARN,
+        )
+        paused = getattr(self, "paused", False)
+        now = time.localtime()
+        self.dash_sub.configure(
+            text=f"{now.tm_mon}月{now.tm_mday}日 周{'一二三四五六日'[now.tm_wday]} · "
+            + ("已暂停监护" if paused else "监护中 · 每秒自动刷新")
+        )
+
+    def _refresh_dash_controls(self) -> None:
+        """受控清单：只列真正设了内存上限的行，按"离上限多近"排序。"""
+        rows = [r for r in self._res_rows if r.get("rule_app") and not r.get("idle")]
+        rules = {r.app.lower(): r for r in self.cfg.resource_rules}
+        ranked: list[tuple[float, dict[str, Any]]] = []
+        for row in rows:
+            rule = rules.get(str(row.get("app") or "").lower())
+            cap = float(getattr(rule, "mem_mb", 0) or 0)
+            mem = float(row.get("mem_mb") or 0)
+            ratio = (mem / cap) if cap else 0.0
+            ranked.append((ratio, row))
+        ranked.sort(key=lambda item: item[0], reverse=True)
+        visible = min(len(self.dash_ctrl_rows), getattr(self, "dash_ctrl_visible_rows", 4))
+        for idx, slot in enumerate(self.dash_ctrl_rows[:visible]):
+            if idx < len(ranked):
+                ratio, row = ranked[idx]
+                rule = rules.get(str(row.get("app") or "").lower())
+                cap = float(getattr(rule, "mem_mb", 0) or 0)
+                mem = float(row.get("mem_mb") or 0)
+                slot["frame"].pack(fill="x", padx=14, pady=5)
+                slot["name"].configure(text=str(row.get("app") or ""))
+                slot["count"].configure(text=str(row.get("count") or 1))
+                slot["value"].configure(
+                    text=f"{mem:.0f} / {cap:.0f} MB" if cap else describe_rule(rule)
+                )
+                color = ERROR if ratio >= 0.95 else (WARN if ratio >= 0.8 else ACCENT)
+                self._draw_ratio_bar(slot["bar"], ratio, color)
+                warn = bool(row.get("warn"))
+                slot["state"].configure(
+                    text="逼近上限" if ratio >= 0.9 else ("有告警" if warn else "已限住"),
+                    bg="#2b1a1a" if ratio >= 0.9 else ACCENT_DIM,
+                    fg=ERROR if ratio >= 0.9 else ACCENT,
+                )
+            else:
+                slot["frame"].pack_forget()
+        extra = len(ranked) - visible
+        self.dash_ctrl_more.configure(
+            text=(f"其余 {extra} 个受控进程在「进程与资源」里查看" if extra > 0 else
+                  ("全部受控进程都在这里" if ranked else "还没有受控进程：到「进程与资源」给程序设个上限")
+                 )
+        )
+
+    @staticmethod
+    def _draw_ratio_bar(canvas: tk.Canvas, ratio: float, color: str) -> None:
+        width = canvas.winfo_width()
+        if width <= 4:
+            canvas.update_idletasks()
+            width = canvas.winfo_width()
+        if width <= 4:
+            return
+        height = max(6, canvas.winfo_height())
+        canvas.delete("all")
+        canvas.create_rectangle(0, 0, width, height, fill="#232a35", outline="")
+        filled = int(width * min(1.0, max(0.0, ratio)))
+        if filled > 0:
+            canvas.create_rectangle(0, 0, filled, height, fill=color, outline="")
 
     def _build_log_page(self, page: tk.Frame) -> None:
         bar = tk.Frame(page, bg=BG)
@@ -638,6 +1244,17 @@ class Dashboard:
     def _append_log(self, text: str, level: str, category: str = "general") -> None:
         clock = time.strftime("%H:%M:%S")
         self.records.append((clock, text, level, category))
+        # 首页时间线：任何一条日志都进最近动作，最多留 20 条
+        try:
+            now = time.time()
+            if any(a[1] == text and now - a[0] < 90 for a in self._recent_actions[-4:]):
+                pass  # 同一句话短时间重复（多个实例同时施限）只在时间线上留一条
+            else:
+                self._recent_actions.append((now, text, level))
+                if len(self._recent_actions) > 20:
+                    del self._recent_actions[:-20]
+        except AttributeError:
+            pass
         if len(self.records) > LOG_LIMIT:
             self.records = self.records[-LOG_LIMIT:]
             # 环形缓冲满了以后不再逐条全量重绘，交给调用方合并成一次。
@@ -730,6 +1347,7 @@ class Dashboard:
         if self.engine is None:
             return
         state = self.engine.snapshot_state()
+        self._groups_state = state
         # 进程视图已并入资源管控页：没有旧列表时只更新左侧统计，不再维护多余的表格
         if hasattr(self, "tree"):
             self.tree.delete(*self.tree.get_children())
@@ -1152,7 +1770,7 @@ class Dashboard:
             return
         if need and not bar.winfo_ismapped():
             height = max(24, canvas.winfo_height() - 4)
-            bar.place(in_=canvas, relx=1.0, rely=0, x=-2, y=2, width=9, height=height, anchor="ne")
+            bar.place(in_=canvas, relx=1.0, rely=0, x=-1, y=2, width=7, height=height, anchor="ne")
         elif not need and bar.winfo_ismapped():
             bar.place_forget()
             canvas.yview_moveto(0.0)
@@ -1278,6 +1896,8 @@ class Dashboard:
             return
         self._reclaiming = True
         self.res_memory_btn.configure(text="腾内存中…", state="disabled")
+        if hasattr(self, "dash_reclaim_btn"):
+            self.dash_reclaim_btn.configure(text="腾内存中…", state="disabled")
         self._res_error("")
 
         def work() -> None:
@@ -1299,12 +1919,15 @@ class Dashboard:
     def _reclaim_done(self, stats: dict, error: str) -> None:
         self._reclaiming = False
         self.res_memory_btn.configure(text="腾内存", state="normal")
+        if hasattr(self, "dash_reclaim_btn"):
+            self.dash_reclaim_btn.configure(text="腾内存", state="normal")
         if error or not stats:
             self._res_error(f"腾内存失败：{error or '没有返回结果'}")
             return
         from . import memory as memory_tools
 
         message = memory_tools.describe(stats)
+        self._reclaimed_mb = float(getattr(self, "_reclaimed_mb", 0.0)) + float(stats.get("gain_mb") or 0.0)
         self._append_log(message, "good" if stats.get("gain_mb") else "muted")
         self._res_error("")
         try:
@@ -1544,6 +2167,9 @@ class Dashboard:
         rows.sort(key=sort_key, reverse=reverse)
         # 未在运行的规则始终垫底，不参与用户排序的视觉干扰
         rows.sort(key=lambda r: bool(r.get("idle")))
+        # 今日看盘复用这一份快照：避免每秒再采一遍样
+        self._res_rows = rows
+        self._res_state = state
         self._update_res_headings()
 
         keyword = self.res_filter_var.get().strip().lower() if hasattr(self, "res_filter_var") else ""
@@ -2640,6 +3266,7 @@ class Dashboard:
             self._refresh_groups()
             self._refresh_resource_page()
             self._layout_resource_body()
+            self._refresh_dashboard()
         self._maybe_trim()
         self._maybe_reclaim()
         self._drain_reclaim()
