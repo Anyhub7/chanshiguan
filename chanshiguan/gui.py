@@ -915,7 +915,7 @@ class Dashboard:
         tk.Label(head, text="目标", bg=CARD, fg=MUTED, font=font(9)).pack(
             side="left", padx=(14, 6)
         )
-        tk.Entry(
+        self.res_app_entry = tk.Entry(
             head,
             textvariable=self.res_app_var,
             bg=BG,
@@ -925,7 +925,11 @@ class Dashboard:
             bd=0,
             width=20,
             font=font(9),
-        ).pack(side="left", ipady=4)
+        )
+        self.res_app_entry.pack(side="left", ipady=4)
+        # 目标只读：永远等于当前选中行。手打名字曾被刷新时序盖掉、把限制写到
+        # 另一个同名/上一行的进程上（"我明明限的 WeChatAppEx，怎么限了别人"）。
+        self.res_app_entry.configure(state="readonly")
         self.res_state_label = tk.Label(
             head, text="未选择", bg=CARD, fg=MUTED, font=font(8)
         )
@@ -1545,9 +1549,12 @@ class Dashboard:
             text="正在按规则约束" if controlled else "暂无应用受控"
         )
         self.res_kpi["rules"][0].configure(text=f"{rules_on} / {rules_total}")
-        self.res_kpi["rules"][1].configure(
-            text="首条命中生效" if rules_total else "点下方新建规则"
-        )
+        if rules_total:
+            names = "、".join(r.app for r in self.cfg.resource_rules[:2])
+            extra = f" 等 {rules_total} 条" if rules_total > 2 else ""
+            self.res_kpi["rules"][1].configure(text=f"{names}{extra}")
+        else:
+            self.res_kpi["rules"][1].configure(text="点下方新建规则")
         self.res_kpi["warnings"][0].configure(
             text=str(warnings), fg=WARN if warnings else TEXT
         )
@@ -1681,11 +1688,14 @@ class Dashboard:
         self._res_error("")
 
     def _save_resource_rule(self) -> None:
-        app = self.res_app_var.get().strip()
-        if not app:
-            self._res_error("应用名不能为空，例如 chrome.exe 或 hexin*")
-            return
         row = getattr(self, "_res_selected_row", {}) or {}
+        app = str(row.get("app") or "").strip()
+        if not app:
+            self._res_error("先点上面一行，再填数值保存——目标只认选中的那一行")
+            return
+        if self.res_app_var.get().strip() != app:
+            # 选区与目标框不同步时以选区为准，防止把限制写到别的进程上
+            self.res_app_var.set(app)
         if row.get("protected"):
             self._res_error("系统关键进程（lsass、winlogon、dwm 等）只读，不能设上限")
             return
@@ -1736,7 +1746,7 @@ class Dashboard:
         self._res_selected_app = app
         self.res_app_var.set(app)
         if hasattr(self, "res_state_label"):
-            self.res_state_label.configure(text="已保存，1~2 秒内生效", fg=ACCENT)
+            self.res_state_label.configure(text=f"已保存：{app} · 1~2 秒内生效", fg=ACCENT)
         self._refresh_resource_page()
 
     def _delete_resource_rule(self) -> None:
