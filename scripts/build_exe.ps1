@@ -30,6 +30,8 @@ if ($hasData) {
     --noconfirm --clean --onedir --windowed `
     --name "铲屎官" `
     --icon "assets\icon.ico" `
+    --version-file "assets\version_info.txt" `
+    --noupx `
     --hidden-import "pystray._win32" `
     --collect-submodules "pystray" `
     --exclude-module ssl `
