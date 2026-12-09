@@ -147,6 +147,11 @@ class Dashboard:
         self._cleaned = 0
         self._groups_seen = 0
         self._last_trim = time.time()
+        self._last_reclaim = time.time()
+        self._reclaiming = False
+        # 后台线程只往队列里放结果，由 _tick 在主线程取出处理：
+        # Tkinter 不允许跨线程调用控件，queue 是唯一安全的交接方式。
+        self._reclaim_queue: queue.Queue = queue.Queue()
         self.tray = None
 
         self.root = tk.Tk()
@@ -837,6 +842,10 @@ class Dashboard:
             toolbar, "解除全部限制", self._release_all_limits, accent=False
         )
         self.res_release_btn.pack(side="right", padx=(0, 10))
+        self.res_memory_btn = self._button(
+            toolbar, "腾内存", self._reclaim_memory, accent=True
+        )
+        self.res_memory_btn.pack(side="right", padx=(0, 6))
 
         table_card = self._card(body)
         table_card.pack(fill="both", expand=True)
@@ -1180,6 +1189,53 @@ class Dashboard:
                 else:
                     note.pack(side="left")
         self._res_compact_width = compact
+
+    def _reclaim_memory(self) -> None:
+        """一键腾内存：回收后台进程工作集 + 清空待机缓存。
+
+        两个动作都只是"把物理页框还给系统"，进程数据一个不丢，之后访问按需
+        软缺页回来；前台有可见窗口的程序不在回收范围内，避免用户正在用的
+        东西卡一下。整趟约 1~2 秒，放后台线程跑，界面不卡。
+        """
+        if getattr(self, "_reclaiming", False):
+            return
+        self._reclaiming = True
+        self.res_memory_btn.configure(text="腾内存中…", state="disabled")
+        self._res_error("")
+
+        def work() -> None:
+            stats: dict = {}
+            error = ""
+            try:
+                from . import memory as memory_tools
+
+                excluded = list(getattr(self.cfg, "global_exclusions", []) or []) + list(
+                    getattr(self.cfg, "protected_processes", []) or []
+                )
+                stats = memory_tools.reclaim(min_mb=24, exclude_names=excluded)
+            except Exception as exc:  # pragma: no cover - 兜底
+                error = f"{type(exc).__name__}: {exc}"
+            self._reclaim_queue.put((dict(stats), error))
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def _reclaim_done(self, stats: dict, error: str) -> None:
+        self._reclaiming = False
+        self.res_memory_btn.configure(text="腾内存", state="normal")
+        if error or not stats:
+            self._res_error(f"腾内存失败：{error or '没有返回结果'}")
+            return
+        from . import memory as memory_tools
+
+        message = memory_tools.describe(stats)
+        self._append_log(message, "ok" if stats.get("gain_mb") else "muted")
+        self._res_error("")
+        try:
+            self.res_state_label.configure(
+                text=message, fg=ACCENT if stats.get("gain_mb") else MUTED
+            )
+        except Exception:
+            pass
 
     def _res_error(self, text: str) -> None:
         """错误提示平时不占位置，只有出错时才出现，免得挤掉表格高度。"""
@@ -1967,6 +2023,9 @@ class Dashboard:
             "感觉不到。填 0 表示不回收，始终保持热态。"
         )
         self.trim_var = tk.StringVar(value=str(self.cfg.idle_trim_seconds))
+        self.autotrim_var = tk.StringVar(
+            value=str(getattr(self.cfg, "memory_autotrim_minutes", 0) or 0)
+        )
         self.maxlog_var = tk.StringVar(value=str(self.cfg.max_log_mb))
         settings = tk.Frame(self.config_inner, bg=CARD2)
         settings.pack(fill="x", pady=(8, 4), ipady=8)
@@ -1975,6 +2034,12 @@ class Dashboard:
             "空闲回收",
             self.trim_var,
             "秒；默认 600，0 表示关闭（关闭后内存常驻约 46 MB）",
+        )
+        self._field(
+            settings,
+            "自动腾内存",
+            self.autotrim_var,
+            "分钟；0 表示关闭，建议关闭——手动点资源页「腾内存」更可控",
         )
         self._field(
             settings,
@@ -2196,6 +2261,7 @@ class Dashboard:
         """把「资源与日志」里的两个数值写回配置并重启监护。"""
         try:
             trim = int(self.trim_var.get().strip() or "0")
+            autotrim = int(self.autotrim_var.get().strip() or "0")
             maxlog = int(self.maxlog_var.get().strip() or "0")
             window = int(self.window_var.get().strip() or "10")
         except ValueError:
@@ -2205,10 +2271,10 @@ class Dashboard:
                 parent=self.root,
             )
             return
-        if trim < 0 or maxlog < 0 or window < 1:
+        if trim < 0 or maxlog < 0 or window < 1 or autotrim < 0:
             messagebox.showwarning(
                 "数值不正确",
-                "空闲回收与日志上限不能是负数，时间窗口至少 1 秒。",
+                "空闲回收、自动腾内存与日志上限不能是负数，时间窗口至少 1 秒。",
                 parent=self.root,
             )
             return
@@ -2218,6 +2284,7 @@ class Dashboard:
             messagebox.showerror("配置读取失败", str(exc), parent=self.root)
             return
         fresh.idle_trim_seconds = trim
+        fresh.memory_autotrim_minutes = autotrim
         fresh.max_log_mb = maxlog
         fresh.service_companion_mode = self.service_mode_var.get() or "off"
         fresh.service_bind_window_seconds = float(window)
@@ -2418,7 +2485,31 @@ class Dashboard:
             self._refresh_resource_page()
             self._layout_resource_body()
         self._maybe_trim()
+        self._maybe_reclaim()
+        self._drain_reclaim()
         self._after_ids["tick"] = self.root.after(1000, self._tick)
+
+    def _drain_reclaim(self) -> None:
+        """在主线程收取后台腾内存结果（工作线程不碰任何 Tk 控件）。"""
+        while True:
+            try:
+                stats, error = self._reclaim_queue.get_nowait()
+            except queue.Empty:
+                return
+            self._reclaim_done(stats, error)
+
+    def _maybe_reclaim(self) -> None:
+        """按配置的间隔自动腾内存；默认 0 = 关闭，只在手动点按钮时执行。"""
+        minutes = int(getattr(self.cfg, "memory_autotrim_minutes", 0) or 0)
+        if minutes <= 0:
+            self._last_reclaim = time.time()
+            return
+        if self._reclaiming or not self.root.winfo_viewable():
+            return
+        if time.time() - self._last_reclaim < minutes * 60:
+            return
+        self._last_reclaim = time.time()
+        self._reclaim_memory()
 
     def _maybe_trim(self) -> None:
         """收在托盘且长时间无操作时，把工作集交还系统，压低驻留内存。"""

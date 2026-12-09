@@ -13,6 +13,9 @@ import psutil
 
 from .models import ProcessInfo
 
+_PROCESS_SET_QUOTA = 0x0100
+_PROCESS_QUERY_LIMITED = 0x1000
+
 # ---------------------------------------------------------------- 权限
 
 
@@ -251,6 +254,56 @@ def enum_pids() -> set[int]:
         return set()
     count = needed.value // ctypes.sizeof(wintypes.DWORD)
     return {int(buf[i]) for i in range(count)}
+
+
+def basic_processes() -> dict[int, tuple[int, str]]:
+    """公开的一次快照：pid -> (父 pid, 进程名)。整机耗时约 1ms。"""
+    return _toolhelp_basic()
+
+
+class _PROCESS_MEMORY_COUNTERS_EX(ctypes.Structure):
+    _fields_ = [
+        ("cb", wintypes.DWORD),
+        ("PageFaultCount", wintypes.DWORD),
+        ("PeakWorkingSetSize", ctypes.c_size_t),
+        ("WorkingSetSize", ctypes.c_size_t),
+        ("QuotaPeakPagedPoolUsage", ctypes.c_size_t),
+        ("QuotaPagedPoolUsage", ctypes.c_size_t),
+        ("QuotaPeakNonPagedPoolUsage", ctypes.c_size_t),
+        ("QuotaNonPagedPoolUsage", ctypes.c_size_t),
+        ("PagefileUsage", ctypes.c_size_t),
+        ("PeakPagefileUsage", ctypes.c_size_t),
+        ("PrivateUsage", ctypes.c_size_t),
+    ]
+
+
+def process_working_set(pid: int) -> int:
+    """读单个进程的物理工作集（字节），失败返回 0。"""
+    if _k32 is None:  # pragma: no cover - 非 Windows
+        return 0
+    handle = None
+    try:
+        handle = _k32.OpenProcess(_QUERY_LIMITED, False, int(pid))
+        if not handle:
+            return 0
+        psapi = ctypes.WinDLL("psapi", use_last_error=True)
+        counters = _PROCESS_MEMORY_COUNTERS_EX()
+        counters.cb = ctypes.sizeof(counters)
+        if not psapi.GetProcessMemoryInfo(
+            handle,
+            ctypes.byref(counters),
+            ctypes.sizeof(counters),
+        ):
+            return 0
+        return int(counters.WorkingSetSize)
+    except Exception:  # pragma: no cover
+        return 0
+    finally:
+        if handle:
+            try:
+                _k32.CloseHandle(handle)
+            except Exception:
+                pass
 
 
 def _toolhelp_basic() -> dict[int, tuple[int, str]]:
@@ -612,21 +665,150 @@ def visible_window_pids() -> set[int]:
     return result
 
 
-def trim_working_set() -> bool:
-    """把本进程的工作集交还系统，降低驻留内存。
+def trim_working_set(pid: int = 0) -> bool:
+    """把工作集交还系统：pid=0 表示本进程，其它值回收该进程。
 
-    只影响铲屎官自身，不创建进程、不触碰其他程序。托盘静默一段时间后调用；
-    之后再次打开界面会按需重新读入页面，代价是几次软缺页，可忽略。
+    EmptyWorkingSet 只把"物理页框"退回可用/待机列表，进程的虚拟内存与数据
+    一个不丢，之后再次访问按需从页面文件/待机列表软缺页回来（微秒级）。
+    只影响指定进程，不创建进程。
     """
     try:
         psapi = ctypes.WinDLL("psapi", use_last_error=True)
         kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
-        kernel32.GetCurrentProcess.restype = wintypes.HANDLE
-        handle = kernel32.GetCurrentProcess()
         psapi.EmptyWorkingSet.argtypes = [wintypes.HANDLE]
         psapi.EmptyWorkingSet.restype = wintypes.BOOL
-        return bool(psapi.EmptyWorkingSet(handle))
+        if not pid:
+            kernel32.GetCurrentProcess.restype = wintypes.HANDLE
+            return bool(psapi.EmptyWorkingSet(kernel32.GetCurrentProcess()))
+        kernel32.OpenProcess.restype = wintypes.HANDLE
+        kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+        handle = kernel32.OpenProcess(_PROCESS_SET_QUOTA | _PROCESS_QUERY_LIMITED, False, int(pid))
+        if not handle:
+            return False
+        try:
+            return bool(psapi.EmptyWorkingSet(handle))
+        finally:
+            kernel32.CloseHandle(handle)
     except Exception:  # pragma: no cover - 非 Windows 或 API 不可用
+        return False
+
+
+# --- 待机列表（Standby Cache）清空 -------------------------------------------------
+#
+# Windows 会把暂时不用的干净页面留在 Standby 列表里当缓存；内存吃紧时它本来
+# 也会自己回收，但在"我要马上腾出物理内存给手动软件"的场景里，主动清一次
+# 能立刻拿回几百 MB。走的是 NtSetSystemInformation(SystemMemoryListInformation)，
+# 需要管理员 + SeProfileSingleProcessPrivilege。
+
+_SYSTEM_MEMORY_LIST_INFORMATION = 80
+_MEMORY_EMPTY_LIST = 2  # 工作集
+_MEMORY_FLUSH_MODIFIED_LIST = 3
+_MEMORY_PURGE_STANDBY_LIST = 4
+_MEMORY_PURGE_LOW_PRIORITY_STANDBY_LIST = 5
+
+
+def _enable_privilege(name: str) -> bool:
+    try:
+        advapi = ctypes.WinDLL("advapi32", use_last_error=True)
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+
+        class _LUID(ctypes.Structure):
+            _fields_ = [("LowPart", wintypes.DWORD), ("HighPart", wintypes.LONG)]
+
+        class _LUID_AND_ATTRIBUTES(ctypes.Structure):
+            _fields_ = [("Luid", _LUID), ("Attributes", wintypes.DWORD)]
+
+        class _TOKEN_PRIVILEGES(ctypes.Structure):
+            _fields_ = [
+                ("PrivilegeCount", wintypes.DWORD),
+                ("Privileges", _LUID_AND_ATTRIBUTES * 1),
+            ]
+
+        token = wintypes.HANDLE()
+        kernel32.GetCurrentProcess.restype = wintypes.HANDLE
+        advapi.OpenProcessToken.argtypes = [
+            wintypes.HANDLE,
+            wintypes.DWORD,
+            ctypes.POINTER(wintypes.HANDLE),
+        ]
+        advapi.OpenProcessToken.restype = wintypes.BOOL
+        advapi.LookupPrivilegeValueW.argtypes = [
+            wintypes.LPCWSTR,
+            wintypes.LPCWSTR,
+            ctypes.POINTER(_LUID),
+        ]
+        advapi.LookupPrivilegeValueW.restype = wintypes.BOOL
+        advapi.AdjustTokenPrivileges.argtypes = [
+            wintypes.HANDLE,
+            wintypes.BOOL,
+            ctypes.POINTER(_TOKEN_PRIVILEGES),
+            wintypes.DWORD,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+        ]
+        advapi.AdjustTokenPrivileges.restype = wintypes.BOOL
+        if not advapi.OpenProcessToken(
+            kernel32.GetCurrentProcess(),
+            0x0020 | 0x0008,  # TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY
+            ctypes.byref(token),
+        ):
+            return False
+        try:
+            luid = _LUID()
+            if not advapi.LookupPrivilegeValueW(None, name, ctypes.byref(luid)):
+                return False
+            privileges = _TOKEN_PRIVILEGES()
+            privileges.PrivilegeCount = 1
+            privileges.Privileges[0].Luid = luid
+            privileges.Privileges[0].Attributes = 0x0002  # SE_PRIVILEGE_ENABLED
+            if not advapi.AdjustTokenPrivileges(
+                token, False, ctypes.byref(privileges), 0, None, None
+            ):
+                return False
+            # 调整成功但特权"不在令牌里"时 Windows 仍返回 TRUE，
+            # 必须用 GetLastError 区分 ERROR_NOT_ALL_ASSIGNED(1300)。
+            return ctypes.get_last_error() != 1300
+        finally:
+            kernel32.CloseHandle(token)
+    except Exception:  # pragma: no cover
+        return False
+
+
+def purge_standby_list(low_priority_only: bool = False) -> tuple[bool, str]:
+    """清空待机列表，把缓存页转成可用内存。返回 (是否成功, 说明)。"""
+    _enable_privilege("SeProfileSingleProcessPrivilege")
+    try:
+        ntdll = ctypes.WinDLL("ntdll", use_last_error=True)
+        command = ctypes.c_int(
+            _MEMORY_PURGE_LOW_PRIORITY_STANDBY_LIST if low_priority_only
+            else _MEMORY_PURGE_STANDBY_LIST
+        )
+        status = ntdll.NtSetSystemInformation(
+            _SYSTEM_MEMORY_LIST_INFORMATION,
+            ctypes.byref(command),
+            ctypes.sizeof(command),
+        )
+        if status == 0:
+            return True, "standby_purged"
+        if status == 0xC0000061:  # STATUS_PRIVILEGE_NOT_HELD
+            return False, "需要管理员权限"
+        return False, f"NTSTATUS 0x{status & 0xFFFFFFFF:08X}"
+    except Exception as exc:  # pragma: no cover
+        return False, f"{type(exc).__name__}: {exc}"
+
+
+def flush_modified_list() -> bool:
+    """把"已修改未写回"的页先刷到磁盘，便于随后并入待机/可用。"""
+    try:
+        ntdll = ctypes.WinDLL("ntdll", use_last_error=True)
+        command = ctypes.c_int(_MEMORY_FLUSH_MODIFIED_LIST)
+        status = ntdll.NtSetSystemInformation(
+            _SYSTEM_MEMORY_LIST_INFORMATION,
+            ctypes.byref(command),
+            ctypes.sizeof(command),
+        )
+        return status == 0
+    except Exception:  # pragma: no cover
         return False
 
 

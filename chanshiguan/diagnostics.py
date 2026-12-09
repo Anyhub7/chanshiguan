@@ -109,6 +109,7 @@ def collect(cfg: Config, config_path: str, data_dir: str) -> dict[str, Any]:
         "manual_rules": len(cfg.manual_rules),
         "global_exclusions": len(cfg.global_exclusions),
         "idle_trim_seconds": cfg.idle_trim_seconds,
+        "memory_autotrim_minutes": getattr(cfg, "memory_autotrim_minutes", 0),
     }
 
 
@@ -138,6 +139,12 @@ def format_report(info: dict[str, Any]) -> str:
         f"全局排除        : {info['global_exclusions']} 项",
         f"空闲内存回收    : "
         + (f"每 {info['idle_trim_seconds']} 秒（托盘静默时）" if info["idle_trim_seconds"] else "关闭"),
+        f"自动腾内存      : "
+        + (
+            f"每 {info['memory_autotrim_minutes']} 分钟"
+            if info.get("memory_autotrim_minutes")
+            else "关闭（资源页手动点「腾内存」）"
+        ),
         f"单进程约束      : {'通过' if info['single_process_ok'] else '不通过'}",
     ]
     if info["single_process_findings"]:
