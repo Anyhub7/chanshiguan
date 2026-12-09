@@ -1,0 +1,233 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>铲屎官 · 今日看盘（设计稿 v1）</title>
+<style>
+  :root{
+    --bg:#0f1115; --card:#171a21; --card2:#1d2129; --border:#262b36;
+    --text:#e6e9ef; --muted:#8b95a7; --accent:#4ade80; --accent-dim:#132a1c;
+    --warn:#fbbf24; --error:#f87171; --blue:#60a5fa;
+  }
+  *{box-sizing:border-box;margin:0;padding:0}
+  body{
+    width:1280px;height:800px;background:var(--bg);color:var(--text);
+    font-family:"Microsoft YaHei UI","Microsoft YaHei",sans-serif;
+    font-size:13px;overflow:hidden;
+  }
+  .win{display:flex;flex-direction:column;height:100%}
+  /* 标题栏 */
+  .titlebar{
+    height:38px;display:flex;align-items:center;justify-content:space-between;
+    padding:0 14px;border-bottom:1px solid var(--border);background:#12151b;
+  }
+  .brand{display:flex;align-items:center;gap:8px}
+  .logo{width:22px;height:22px;border-radius:6px;background:linear-gradient(135deg,#4ade80,#2ea86a);
+    display:flex;align-items:center;justify-content:center;font-size:12px}
+  .brand b{font-size:14px;letter-spacing:.5px}
+  .brand span{color:var(--muted);font-size:12px}
+  .winbtns{display:flex;gap:18px;color:var(--muted);font-size:12px}
+  /* 主体 */
+  .body{display:flex;flex:1;min-height:0}
+  /* 左侧导航 */
+  .nav{width:178px;border-right:1px solid var(--border);padding:14px 10px;display:flex;flex-direction:column}
+  .nav-item{padding:9px 12px;border-radius:8px;color:var(--muted);margin-bottom:4px;font-size:13px}
+  .nav-item.active{background:var(--card2);color:var(--text);box-shadow:inset 2px 0 0 var(--accent)}
+  .nav-footer{margin-top:auto;color:#5b6474;font-size:11px;line-height:1.7;padding:0 6px}
+  /* 右侧内容 */
+  .main{flex:1;padding:16px 18px 14px;display:flex;flex-direction:column;gap:12px;min-width:0}
+  .head{display:flex;align-items:flex-end;justify-content:space-between}
+  .head h1{font-size:20px;font-weight:600;letter-spacing:.5px}
+  .head .sub{color:var(--muted);font-size:12px;margin-top:5px}
+  .pill{display:inline-flex;align-items:center;gap:6px;padding:5px 10px;border-radius:999px;
+    background:var(--accent-dim);color:var(--accent);font-size:12px}
+  .dot{width:6px;height:6px;border-radius:50%;background:var(--accent)}
+  .ghost{padding:7px 12px;border:1px solid var(--border);border-radius:8px;color:var(--muted);font-size:12px;background:#14171d}
+  /* KPI */
+  .kpis{display:grid;grid-template-columns:repeat(4,1fr);gap:10px}
+  .kpi{background:var(--card);border:1px solid var(--border);border-radius:12px;padding:12px 14px;position:relative;overflow:hidden}
+  .kpi .label{color:var(--muted);font-size:12px}
+  .kpi .num{font-size:26px;font-weight:600;margin-top:6px;display:flex;align-items:baseline;gap:6px}
+  .kpi .num small{font-size:12px;color:var(--muted);font-weight:400}
+  .kpi .note{margin-top:6px;font-size:11px;color:#6f7a8c}
+  .kpi .bar{position:absolute;left:0;top:0;bottom:0;width:3px;background:var(--accent);opacity:.9}
+  .kpi.b2 .bar{background:var(--blue)} .kpi.b3 .bar{background:var(--warn)} .kpi.b4 .bar{background:#a78bfa}
+  /* 中间两栏 */
+  .mid{display:grid;grid-template-columns:1.45fr 1fr;gap:12px;min-height:0}
+  .panel{background:var(--card);border:1px solid var(--border);border-radius:12px;padding:12px 14px;display:flex;flex-direction:column}
+  .panel h3{font-size:13px;font-weight:600;display:flex;justify-content:space-between;align-items:center}
+  .panel h3 em{font-style:normal;color:var(--muted);font-size:11px;font-weight:400}
+  /* 内存水位 */
+  .mem-top{display:flex;align-items:baseline;gap:10px;margin-top:10px}
+  .mem-top .big{font-size:30px;font-weight:600;color:var(--accent)}
+  .mem-top .big small{font-size:12px;color:var(--muted);font-weight:400;margin-left:4px}
+  .mem-top .right{margin-left:auto;color:var(--muted);font-size:11px;text-align:right;line-height:1.6}
+  .stack{display:flex;height:16px;border-radius:6px;overflow:hidden;margin-top:10px;border:1px solid var(--border)}
+  .stack i{display:block;height:100%}
+  .legend{display:flex;gap:14px;margin-top:9px;color:var(--muted);font-size:11px;flex-wrap:wrap}
+  .legend b{display:inline-block;width:8px;height:8px;border-radius:2px;margin-right:5px}
+  .hint{margin-top:auto;padding-top:10px;color:#6f7a8c;font-size:11px;border-top:1px dashed #242a34}
+  /* 时间线 */
+  .tl{display:flex;flex-direction:column;gap:9px;margin-top:10px}
+  .tl .row{display:flex;gap:9px;font-size:12px;color:#c9d0dc}
+  .tl .row time{color:#5f6a7c;width:44px;flex:none;font-variant-numeric:tabular-nums}
+  .tl .row i{width:6px;height:6px;border-radius:50%;margin-top:6px;flex:none}
+  .tl .row .txt{line-height:1.5}
+  .tl .row .txt b{color:var(--text);font-weight:500}
+  /* 受控清单 */
+  .tbl{width:100%;border-collapse:collapse;margin-top:8px}
+  .tbl th{color:#6f7a8c;font-size:11px;font-weight:400;text-align:left;padding:6px 8px;border-bottom:1px solid #222833}
+  .tbl td{padding:8px;font-size:12px;border-bottom:1px solid #1b2029}
+  .tbl .name{display:flex;align-items:center;gap:8px}
+  .chip{width:22px;height:22px;border-radius:6px;background:#232a35;display:flex;align-items:center;justify-content:center;font-size:10px;color:#93a0b4}
+  .prog{height:8px;border-radius:4px;background:#232a35;position:relative;overflow:hidden}
+  .prog i{position:absolute;left:0;top:0;bottom:0;border-radius:4px}
+  .num2{font-variant-numeric:tabular-nums;color:#aab4c6}
+  .state{font-size:11px;padding:3px 7px;border-radius:5px}
+  .ok{background:#12251a;color:var(--accent)} .hot{background:#2b1a1a;color:var(--error)}
+  /* 底部动作 */
+  .actions{display:flex;align-items:center;gap:12px;background:var(--card);border:1px solid var(--border);border-radius:12px;padding:12px 14px}
+  .btn-main{background:var(--accent);color:#07130c;font-weight:600;font-size:13px;padding:10px 20px;border-radius:9px;border:0}
+  .btn-main small{font-weight:400;opacity:.75;margin-left:8px}
+  .btn-ghost{background:#14171d;border:1px solid var(--border);color:#c9d0dc;font-size:12px;padding:10px 14px;border-radius:9px}
+  .switch{margin-left:auto;display:flex;align-items:center;gap:10px;color:var(--muted);font-size:12px}
+  .knob{width:34px;height:18px;border-radius:999px;background:#2b3442;position:relative}
+  .knob:after{content:"";position:absolute;right:2px;top:2px;width:14px;height:14px;border-radius:50%;background:var(--accent)}
+</style>
+</head>
+<body>
+<div class="win">
+  <div class="titlebar">
+    <div class="brand">
+      <div class="logo">🐱</div>
+      <b>铲屎官</b><span>进程监护 · 内存管家</span>
+    </div>
+    <div class="winbtns"><span>—</span><span>□</span><span>✕</span></div>
+  </div>
+
+  <div class="body">
+    <div class="nav">
+      <div class="nav-item active">今日看盘</div>
+      <div class="nav-item">进程与资源</div>
+      <div class="nav-item">工作日志</div>
+      <div class="nav-item">功能配置</div>
+      <div class="nav-item">关于</div>
+      <div class="nav-footer">v1.9.5 · 管理员<br>守护中 · 单实例</div>
+    </div>
+
+    <div class="main">
+      <div class="head">
+        <div>
+          <h1>今日看盘</h1>
+          <div class="sub">12月9日 周二 · 刚开机 1 小时 12 分 · 每秒自动刷新</div>
+        </div>
+        <div style="display:flex;gap:10px;align-items:center">
+          <span class="pill"><span class="dot"></span>监护中</span>
+          <span class="ghost">暂停监护</span>
+          <span class="ghost">收进托盘</span>
+        </div>
+      </div>
+
+      <div class="kpis">
+        <div class="kpi">
+          <div class="bar"></div>
+          <div class="label">正在监护</div>
+          <div class="num">8 <small>个应用 · 37 个进程</small></div>
+          <div class="note">微信 · 浏览器 · 办公三件套 · 网盘</div>
+        </div>
+        <div class="kpi b2">
+          <div class="bar"></div>
+          <div class="label">今日清掉残留</div>
+          <div class="num">21 <small>个进程</small></div>
+          <div class="note">最近：hexinhelper ×3 · hxdaemon ×2</div>
+        </div>
+        <div class="kpi b3">
+          <div class="bar"></div>
+          <div class="label">今日腾出内存</div>
+          <div class="num">1.1 <small>GB</small></div>
+          <div class="note">工作集 812MB + 待机缓存 163MB</div>
+        </div>
+        <div class="kpi b4">
+          <div class="bar"></div>
+          <div class="label">受控规则</div>
+          <div class="num">3 <small>条 · 全部生效</small></div>
+          <div class="note">1 条逼近上限，其余稳定</div>
+        </div>
+      </div>
+
+      <div class="mid">
+        <div class="panel">
+          <h3>系统内存水位 <em>15.7 GB 总量</em></h3>
+          <div class="mem-top">
+            <div class="big">6.3<small>GB 可用</small></div>
+            <div class="right">已用 9.4 GB（60%）<br>待机缓存 0.7 GB · 修改页 3 MB</div>
+          </div>
+          <div class="stack">
+            <i style="width:30.5%;background:#4a5568"></i>
+            <i style="width:24.8%;background:#a3b3c9"></i>
+            <i style="width:4.5%;background:#fbbf24"></i>
+            <i style="width:40.2%;background:#2f3a48"></i>
+          </div>
+          <div class="legend">
+            <span><b style="background:#4a5568"></b>应用程序 4.8GB</span>
+            <span><b style="background:#a3b3c9"></b>系统与驱动 3.9GB</span>
+            <span><b style="background:#fbbf24"></b>待机 0.7GB · 可腾</span>
+            <span><b style="background:#2f3a48"></b>空闲 6.3GB</span>
+          </div>
+          <div class="hint">待机缓存里 0.7GB 可一键转为可用内存；前台窗口的进程不会被回收。</div>
+        </div>
+
+        <div class="panel">
+          <h3>最近动作 <em>点条目看日志</em></h3>
+          <div class="tl">
+            <div class="row"><time>15:18</time><i style="background:#4ade80"></i><div class="txt"><b>清理残留</b> 同花顺 → hexinhelper、hxdaemon 共 3 个</div></div>
+            <div class="row"><time>15:16</time><i style="background:#fbbf24"></i><div class="txt"><b>腾内存</b> 腾出 812MB（可用 5.4→6.3GB）</div></div>
+            <div class="row"><time>15:10</time><i style="background:#60a5fa"></i><div class="txt">规则生效 WeChatAppEx ≤200MB（10 实例）</div></div>
+            <div class="row"><time>14:52</time><i style="background:#4ade80"></i><div class="txt"><b>托管服务</b> 同花顺服务正常停止</div></div>
+            <div class="row"><time>14:37</time><i style="background:#a78bfa"></i><div class="txt">规则变更 wetype_update ≤1MB（已记录）</div></div>
+          </div>
+        </div>
+      </div>
+
+      <div class="panel" style="flex:1;min-height:0">
+        <h3>受控清单 <em>实测 vs 上限 · 点行跳进程页</em></h3>
+        <table class="tbl">
+          <tr><th style="width:34%">程序</th><th style="width:12%">实例</th><th style="width:20%">实测 / 上限</th><th style="width:22%">占用</th><th style="width:12%">状态</th></tr>
+          <tr>
+            <td><div class="name"><span class="chip">W</span>WeChatAppEx.exe</div></td>
+            <td class="num2">10</td><td class="num2">186 / 200 MB</td>
+            <td><div class="prog"><i style="width:93%;background:#fbbf24"></i></div></td>
+            <td><span class="state hot">逼近上限</span></td>
+          </tr>
+          <tr>
+            <td><div class="name"><span class="chip">E</span>msedgewebview2.exe</div></td>
+            <td class="num2">6</td><td class="num2">74 / 100 MB</td>
+            <td><div class="prog"><i style="width:74%;background:#4ade80"></i></div></td>
+            <td><span class="state ok">已限住</span></td>
+          </tr>
+          <tr>
+            <td><div class="name"><span class="chip">U</span>updater.exe</div></td>
+            <td class="num2">1</td><td class="num2">1 / 1 MB</td>
+            <td><div class="prog"><i style="width:100%;background:#4ade80"></i></div></td>
+            <td><span class="state ok">已限住</span></td>
+          </tr>          <tr>
+            <td><div class="name"><span class="chip">O</span>OfficeClickToRun.exe</div></td>
+            <td class="num2">2</td><td class="num2">38 / 100 MB</td>
+            <td><div class="prog"><i style="width:38%;background:#4ade80"></i></div></td>
+            <td><span class="state ok">已限住</span></td>
+          </tr>
+        </table>
+        <div class="hint">受控进程共 17 个，这里只列前 4 条 · 点「进程与资源」看全部与手动调上限</div>
+      </div>
+
+      <div class="actions">
+        <button class="btn-main">腾内存<small>预计 +800MB</small></button>
+        <button class="btn-ghost">一键解除全部限制</button>
+        <div class="switch">资源管控<span class="knob"></span></div>
+      </div>
+    </div>
+  </div>
+</div>
+</body>
+</html>
+

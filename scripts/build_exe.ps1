@@ -32,12 +32,36 @@ if ($hasData) {
     --icon "assets\icon.ico" `
     --hidden-import "pystray._win32" `
     --collect-submodules "pystray" `
+    --exclude-module ssl `
+    --exclude-module _ssl `
+    --exclude-module _hashlib `
+    --exclude-module http `
+    --exclude-module xmlrpc `
+    --exclude-module email `
+    --exclude-module unittest `
+    --exclude-module pydoc `
+    --exclude-module asyncio `
+    --exclude-module concurrent `
+    --exclude-module multiprocessing `
+    --exclude-module lib2to3 `
+    --exclude-module distutils `
+    --exclude-module setuptools `
+    --exclude-module pip `
     --distpath "dist" --workpath "build" `
     "gui_entry.py"
 
 if ($LASTEXITCODE -ne 0) {
     Write-Error "打包失败"
     exit 1
+}
+
+# 3. 瘦身：Pillow 只用来画图标 + 出 PNG（内存里），AVIF/WebP/字体渲染插件从不加载。
+#    这些 .pyd 是 Pillow 的懒加载插件，删掉不影响 Image.new/ImageDraw/resize/PNG。
+$pilDir = Join-Path $root "dist\铲屎官\_internal\PIL"
+foreach ($name in @("_avif.cp312-win_amd64.pyd", "_webp.cp312-win_amd64.pyd",
+                    "_imagingcms.cp312-win_amd64.pyd", "_imagingft.cp312-win_amd64.pyd")) {
+    $file = Join-Path $pilDir $name
+    if (Test-Path $file) { Remove-Item $file -Force }
 }
 
 $exe = Join-Path $root "dist\铲屎官\铲屎官.exe"

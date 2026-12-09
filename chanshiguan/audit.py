@@ -36,8 +36,13 @@ def canonical(rule: ResourceRule) -> str:
 
 
 def fingerprint(rules: Iterable[ResourceRule]) -> str:
+    """规则集合的短指纹。
+
+    用 blake2b（内置 ``_blake2``，约 100KB）而不是 sha1：sha1 走 OpenSSL，
+    打包会顺带拖进 5MB 的 libcrypto/libssl——本地单机工具根本用不上 TLS。
+    """
     text = "\n".join(sorted(canonical(rule) for rule in rules))
-    return hashlib.sha1(text.encode("utf-8")).hexdigest()[:10]
+    return hashlib.blake2b(text.encode("utf-8"), digest_size=5).hexdigest()
 
 
 def summary(rules: Iterable[ResourceRule], limit: int = 6) -> str:
