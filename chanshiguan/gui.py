@@ -982,6 +982,13 @@ class Dashboard:
             bd=0,
             width=20,
             font=font(9),
+            # readonly/disabled 状态在 Windows 默认主题下会用系统白底，
+            # 而我们文字是浅色 → 白底白字看不见。这里显式把两种状态也染成深色。
+            readonlybackground=BG,
+            disabledbackground=BG,
+            disabledforeground=TEXT,
+            selectbackground=BORDER,
+            selectforeground=TEXT,
         )
         self.res_app_entry.pack(side="left", ipady=4)
         # 目标只读：永远等于当前选中行。手打名字曾被刷新时序盖掉、把限制写到
@@ -1049,13 +1056,35 @@ class Dashboard:
         duty_wrap.pack(side="left")
         self.res_duty_wrap = duty_wrap
         tk.Label(duty_wrap, text="超限动作", bg=CARD, fg=MUTED, font=font(9)).pack(side="left")
-        duty = ttk.Combobox(
+        # 用 tk.OptionMenu 而不是 ttk.Combobox：ttk 在 Windows 原生主题下不接受
+        # 自定义底色，readonly 会回到系统白底，跟浅色文字叠在一起等同隐形。
+        duty = tk.OptionMenu(
             duty_wrap,
-            textvariable=self.res_duty_var,
-            values=("不冻结", "GPU 超限时冻结", "连接超限时冻结"),
-            state="readonly",
-            width=13,
+            self.res_duty_var,
+            "不冻结",
+            "GPU 超限时冻结",
+            "连接超限时冻结",
+        )
+        duty.configure(
+            bg=CARD2,
+            fg=TEXT,
+            activebackground=BORDER,
+            activeforeground=TEXT,
+            relief="flat",
+            bd=0,
+            highlightthickness=0,
             font=font(9),
+            width=14,
+            anchor="w",
+        )
+        menu = duty["menu"]
+        menu.configure(
+            bg=CARD,
+            fg=TEXT,
+            activebackground=ACCENT_DIM,
+            activeforeground=TEXT,
+            font=font(9),
+            bd=0,
         )
         duty.pack(side="left", padx=(6, 12))
         for var, label in ((self.res_bg_var, "降权"), (self.res_enabled_var, "启用")):
