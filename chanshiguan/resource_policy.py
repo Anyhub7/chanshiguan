@@ -55,6 +55,17 @@ def limits(rule: ResourceRule | None) -> tuple[int, int]:
     return (cpu_rate(rule.cpu_percent), mem_bytes(rule.mem_mb))
 
 
+def _path_anchored(rule_path: str, exe: str) -> bool:
+    """进程是否落在规则定锚的路径下（文件全路径或目录均可）。"""
+    anchor = os.path.normcase(rule_path.strip().rstrip("\\/"))
+    target = os.path.normcase(exe.strip())
+    if not anchor or not target:
+        return False
+    if target == anchor:
+        return True
+    return target.startswith(anchor + os.sep)
+
+
 def match_rule(
     rules: list[ResourceRule], name: str, exe: str = ""
 ) -> ResourceRule | None:
@@ -62,6 +73,9 @@ def match_rule(
 
     解释型程序的进程名是 python.exe，但入口是脚本文件，所以入口文件名也要比，
     否则用户按脚本名写的规则永远命中不了。
+
+    规则带 ``path`` 定锚时，还要求进程确实落在那条路径/目录下：同名不同源的
+    进程（各家都叫 updater.exe）不会互相串，重启后也不会"限制跑到别的进程"。
     """
     name = (name or "").strip().lower()
     exe = (exe or "").strip().lower()
@@ -70,9 +84,16 @@ def match_rule(
         if not rule.enabled or not rule.app:
             continue
         pattern = rule.app.strip().lower()
+        hit = False
         for candidate in (name, base, exe):
             if candidate and glob_match(candidate, pattern):
-                return rule
+                hit = True
+                break
+        if not hit:
+            continue
+        if rule.path and not _path_anchored(rule.path, exe):
+            continue
+        return rule
     return None
 
 

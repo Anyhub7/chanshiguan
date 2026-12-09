@@ -944,6 +944,33 @@ class Dashboard:
         self._res_field(form, 1, 0, "GPU 告警 %", self.res_gpu_var, 8)
         self._res_field(form, 1, 2, "连接告警", self.res_net_var, 8)
 
+        # 定锚路径：留空就是"同名进程全受限"，填上就只限这条路径/目录下的，
+        # 避免各家都叫 updater.exe 的进程互相串（重启后限制跑到别的进程）。
+        self.res_path_var = tk.StringVar()
+        path_row = tk.Frame(editor, bg=CARD)
+        path_row.pack(fill="x", padx=14, pady=(4, 0))
+        tk.Label(
+            path_row, text="限定路径", bg=CARD, fg=MUTED, font=font(9)
+        ).pack(side="left")
+        tk.Entry(
+            path_row,
+            textvariable=self.res_path_var,
+            bg=BG,
+            fg=TEXT,
+            insertbackground=TEXT,
+            relief="flat",
+            bd=0,
+            font=font(8),
+        ).pack(side="left", fill="x", expand=True, padx=(6, 8), ipady=3)
+        self.res_path_hint = tk.Label(
+            path_row, text="留空＝同名进程全受限", bg=CARD, fg=MUTED, font=font(8)
+        )
+        self.res_path_hint.pack(side="left")
+        # 老规则：点一下就把选中行的目录钉上去，免得被人同名进程串走
+        self._button(path_row, "钉住", self._pin_res_path, accent=False).pack(
+            side="left", padx=(8, 0)
+        )
+
         foot = tk.Frame(editor, bg=CARD)
         foot.pack(fill="x", padx=14, pady=(4, 8))
         # 按钮先 pack（占位优先），窗口再窄也只会挤左边的说明，不会把按钮挤出可视区
@@ -1581,9 +1608,9 @@ class Dashboard:
             if rule.app == app:
                 rule_index = index
                 break
-        self._fill_res_editor(rule_index, app)
+        self._fill_res_editor(rule_index, app, str(row.get("exe") or ""))
 
-    def _fill_res_editor(self, index: int, app: str) -> None:
+    def _fill_res_editor(self, index: int, app: str, exe_path: str = "") -> None:
         self._res_edit_index = index
         self._res_error("")
         self.res_editor_title.configure(text=f"{app or '点上方任一行'}")
@@ -1591,6 +1618,7 @@ class Dashboard:
         self._update_res_detail(app)
         if 0 <= index < len(self.cfg.resource_rules):
             rule = self.cfg.resource_rules[index]
+            self.res_path_var.set(rule.path)
             self.res_cpu_var.set(f"{rule.cpu_percent:g}")
             self.res_mem_var.set(str(rule.mem_mb))
             self.res_gpu_var.set(f"{rule.gpu_warn_percent:g}")
@@ -1603,6 +1631,8 @@ class Dashboard:
             if hasattr(self, "res_state_label"):
                 self.res_state_label.configure(text="已保存，可改完直接保存", fg=ACCENT)
         else:
+            # 新规则默认把当前选中进程所在的目录钉住：同名不同源的同名进程不再互串
+            self.res_path_var.set(os.path.dirname(exe_path) if exe_path else "")
             self.res_cpu_var.set("0")
             self.res_mem_var.set("0")
             self.res_gpu_var.set("0")
@@ -1640,6 +1670,16 @@ class Dashboard:
         self.res_tree.selection_remove(*self.res_tree.selection())
         self._fill_res_editor(-1, "")
 
+    def _pin_res_path(self) -> None:
+        """把选中进程所在的目录钉进"限定路径"，不让同名异源进程串走规则。"""
+        row = getattr(self, "_res_selected_row", {}) or {}
+        exe = str(row.get("exe") or "")
+        if not exe:
+            self._res_error("先点一行，钉住的是那一行的程序目录")
+            return
+        self.res_path_var.set(os.path.dirname(exe))
+        self._res_error("")
+
     def _save_resource_rule(self) -> None:
         app = self.res_app_var.get().strip()
         if not app:
@@ -1668,6 +1708,7 @@ class Dashboard:
             return
         rule = ResourceRule(
             app=app,
+            path=self.res_path_var.get().strip(),
             cpu_percent=cpu,
             mem_mb=mem,
             background=bool(self.res_bg_var.get()),

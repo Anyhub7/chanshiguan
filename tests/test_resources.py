@@ -47,6 +47,37 @@ class RuleMatchTests(unittest.TestCase):
     def test_empty_app_skipped(self) -> None:
         self.assertIsNone(policy.match_rule([rule(app="")], "a.exe"))
 
+    def test_path_anchor_keeps_rule_on_same_program(self) -> None:
+        """同名不同源的进程不能互相串（各家都叫 updater.exe）。"""
+        anchored = rule(app="updater.exe", path=r"D:\Program Files\WeType", mem_mb=50)
+        rules = [anchored]
+        self.assertIs(
+            policy.match_rule(rules, "updater.exe", r"D:\Program Files\WeType\updater.exe"),
+            anchored,
+        )
+        self.assertIsNone(
+            policy.match_rule(rules, "updater.exe", r"C:\Other\updater.exe")
+        )
+        self.assertIsNone(policy.match_rule(rules, "updater.exe"))
+
+    def test_path_anchor_accepts_exe_path(self) -> None:
+        anchored = rule(app="updater.exe", path=r"D:\Apps\Foo\updater.exe")
+        self.assertIs(
+            policy.match_rule([anchored], "updater.exe", r"d:\apps\foo\Updater.exe"),
+            anchored,
+        )
+        self.assertIsNone(
+            policy.match_rule([anchored], "updater.exe", r"D:\Apps\Foo2\updater.exe")
+        )
+
+    def test_path_anchor_skips_to_next_rule(self) -> None:
+        wrong_site = rule(app="updater.exe", path=r"C:\Other", mem_mb=1)
+        anywhere = rule(app="updater.exe", mem_mb=200)
+        matched = policy.match_rule(
+            [wrong_site, anywhere], "updater.exe", r"D:\Apps\Foo\updater.exe"
+        )
+        self.assertIs(matched, anywhere)
+
 
 class UnitTests(unittest.TestCase):
     def test_cpu_clamp(self) -> None:

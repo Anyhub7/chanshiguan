@@ -247,6 +247,9 @@ class ResourceRule:
     """
 
     app: str = ""
+    # 定锚路径：可执行文件全路径或其所在目录。留空＝只按名字匹配（同名进程全部受限），
+    # 填了就额外要求"进程落在该路径/目录下"，避免不同厂商的同名进程互相串。
+    path: str = ""
     # 整机百分比上限（与任务管理器同口径），0 表示不限
     cpu_percent: float = 0.0
     # 整组提交内存上限（MB），0 表示不限
@@ -272,6 +275,7 @@ class ResourceRule:
 
         return ResourceRule(
             app=str(data.get("app") or ""),
+            path=str(data.get("path") or ""),
             cpu_percent=_num("cpu_percent", float, 0.0),
             mem_mb=_num("mem_mb", int, 0),
             background=bool(data.get("background", True)),
