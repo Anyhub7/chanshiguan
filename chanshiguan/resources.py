@@ -148,6 +148,13 @@ if _kernel32 is not None:  # pragma: no cover - 原型声明，避免 HANDLE 被
         ctypes.c_size_t,
         ctypes.c_size_t,
     ]
+    _kernel32.SetProcessWorkingSetSizeEx.restype = wintypes.BOOL
+    _kernel32.SetProcessWorkingSetSizeEx.argtypes = [
+        wintypes.HANDLE,
+        ctypes.c_size_t,
+        ctypes.c_size_t,
+        wintypes.DWORD,
+    ]
     _kernel32.SetProcessInformation.restype = wintypes.BOOL
     _kernel32.SetProcessInformation.argtypes = [
         wintypes.HANDLE,
@@ -172,6 +179,8 @@ if _kernel32 is not None:  # pragma: no cover - 原型声明，避免 HANDLE 被
     _pdh.PdhGetFormattedCounterArrayW.restype = ctypes.c_uint32
 
 PROCESS_QUERY_LIMITED = 0x1000
+#: 进程级工作集配额：超过上限由系统强制换出（SetProcessWorkingSetSizeEx 的 flags）
+QUOTA_LIMITS_HARDWS_MAX_ENABLE = 0x00000008
 
 _PID_RE = re.compile(r"pid_(\d+)_")
 
@@ -255,6 +264,48 @@ class JobControl:
             except Exception:  # pragma: no cover
                 pass
             self.handle = None
+
+
+def set_working_set_hard_max(pid: int, mb: int) -> tuple[bool, int]:
+    """给单个进程设"工作集硬上限"：物理内存超过这个数，系统就强制换出。
+
+    Job 的内存上限管的是**提交内存**（commit），任务管理器那列"内存"是**专用工作
+    集**（RSS）。两者不是一个口径，所以只设 Job 时，RSS 仍可能短时冲破上限。
+    把任务管理器看到的那一列也钉死，用户才不会觉得"限制了还在涨"。
+
+    这是进程级配额（QUOTA_LIMITS_HARDWS_MAX_ENABLE），对同用户的进程不需要提权；
+    代价是超限后频繁软缺页，对长期闲置的小程序容器可忽略，对正在前台干重活的
+    进程会明显变慢——因此只在用户确实设了内存上限时使用。
+    """
+    if _kernel32 is None:
+        return (False, 87)
+    handle = _kernel32.OpenProcess(PROCESS_SET_QUOTA | PROCESS_QUERY_LIMITED, False, int(pid))
+    if not handle:
+        return (False, _last_error())
+    try:
+        cap = max(1, int(mb)) * 1024 * 1024
+        floor = max(8 * 1024 * 1024, cap // 4)
+        ok = bool(_kernel32.SetProcessWorkingSetSizeEx(handle, floor, cap, QUOTA_LIMITS_HARDWS_MAX_ENABLE))
+        return (ok, 0 if ok else _last_error())
+    except Exception:  # pragma: no cover
+        return (False, 87)
+    finally:
+        _kernel32.CloseHandle(handle)
+
+
+def clear_working_set_limit(pid: int) -> None:
+    """解除工作集上限（进程退出前/撤限时用），失败忽略。"""
+    if _kernel32 is None:
+        return
+    handle = _kernel32.OpenProcess(PROCESS_SET_QUOTA, False, int(pid))
+    if not handle:
+        return
+    try:
+        _kernel32.SetProcessWorkingSetSizeEx(handle, 0, 0, 0)
+    except Exception:  # pragma: no cover
+        pass
+    finally:
+        _kernel32.CloseHandle(handle)
 
 
 def set_background(pid: int) -> bool:
@@ -820,6 +871,8 @@ class _State:
     background: bool = False
     background_pids: set[int] = field(default_factory=set)
     assigned: set[int] = field(default_factory=set)
+    # 已设了"工作集硬上限"的进程（Job 只管提交内存，这一列才是任务管理器看到的）
+    ws_limited: set[int] = field(default_factory=set)
     cpu: float = 0.0
     mem_mb: float = 0.0
     disk_bps: float = 0.0
@@ -908,6 +961,7 @@ class ResourceManager:
             return
         state.assigned.discard(pid)
         state.background_pids.discard(pid)
+        state.ws_limited.discard(pid)  # 上限已随进程留在旧组，新组会重设
         if pid in state.targets:
             state.targets.remove(pid)
         self.metrics.forget([pid])
@@ -935,6 +989,9 @@ class ResourceManager:
         for pid in list(state.background_pids):
             clear_background(pid)
         state.background_pids.clear()
+        for pid in list(state.ws_limited):
+            clear_working_set_limit(pid)
+        state.ws_limited.clear()
         self.metrics.forget(list(state.assigned))
         if state.rule is not None and (state.cpu_rate or state.mem_bytes or state.background):
             self._log(
@@ -1003,6 +1060,10 @@ class ResourceManager:
         for pid in list(state.background_pids):
             clear_background(pid)
         state.background_pids.clear()
+        # 进程级工作集上限不是 Job，关 Job 不会撤；换规则/解除时必须自己放开
+        for pid in list(state.ws_limited):
+            clear_working_set_limit(pid)
+        state.ws_limited.clear()
         state.assigned.clear()
         state.cpu_rate = state.mem_bytes = 0
         self.metrics.forget([state.root_pid])
@@ -1197,14 +1258,57 @@ class ResourceManager:
 
     def _assign(self, state: _State, pid: int) -> None:
         if state.job is None or pid in state.assigned:
+            self._pin_working_set(state, pid)
             return
         ok, err = state.job.assign(pid)
         if ok:
             state.assigned.add(pid)
-        elif err == 5:
-            self._deny(state, "job_conflict", "进程已在别的作业里，改用后台降级")
+            self._pin_working_set(state, pid)
+            return
+        # 87 = ERROR_INVALID_PARAMETER：最常见的是 OpenProcess 时进程已经退出
+        # （PID 失效），并不是"作业冲突"。别把它报成吓人的"加入作业失败"。
+        try:
+            alive = psutil.pid_exists(pid)
+        except Exception:
+            alive = True
+        if not alive:
+            self._deny(state, "gone", "进程已退出，跳过施限")
+            return
+        if err == 5:
+            self._deny(state, "job_conflict", "进程已在别的作业里，改用后台降级 + 工作集上限")
         else:
-            self._deny(state, f"assign:{err}", f"加入作业失败（错误码 {err}）")
+            self._deny(state, f"assign:{err}", f"加入作业失败（错误码 {err}），改用工作集上限")
+            # 再试一次：刚启动的 Chromium 子进程偶尔会瞬态失败
+            ok2, err2 = state.job.assign(pid)
+            if ok2:
+                state.assigned.add(pid)
+                self._pin_working_set(state, pid)
+                return
+        # 进不了 Job 的进程，至少把"任务管理器里的内存"钉住 + 降权
+        self._pin_working_set(state, pid)
+        self._soft(state, pid)
+
+    def _pin_working_set(self, state: _State, pid: int) -> None:
+        """给目标进程设工作集硬上限：让任务管理器里的"内存"也不许超过设定值。
+
+        只在规则确实写了内存上限时做，且每个进程只设一次。
+        """
+        if not state.mem_bytes or pid in state.ws_limited:
+            return
+        mb = int(state.mem_bytes // 1048576)
+        if mb <= 0:
+            return
+        ok, err = set_working_set_hard_max(pid, mb)
+        if ok:
+            state.ws_limited.add(pid)
+            return
+        try:
+            alive = psutil.pid_exists(pid)
+        except Exception:
+            alive = True
+        if not alive:
+            return
+        self._deny(state, f"ws:{err}", f"工作集上限设置失败（错误码 {err}），继续按周期回收")
 
     def _soft(self, state: _State, pid: int) -> None:
         if pid in state.background_pids:

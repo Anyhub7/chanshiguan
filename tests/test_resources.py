@@ -488,6 +488,58 @@ class ManagerTests(unittest.TestCase):
 
         self.assertTrue(trim_working_set(os.getpid()))
 
+    def test_working_set_hard_max_applies_and_clears(self) -> None:
+        """设了内存上限，任务管理器那一列（工作集）也得被钉住，撤限要还原。"""
+        if sys.platform != "win32":  # pragma: no cover
+            self.skipTest("仅 Windows")
+        from chanshiguan.resources import clear_working_set_limit, set_working_set_hard_max
+
+        ok, err = set_working_set_hard_max(os.getpid(), 64)
+        self.assertTrue(ok, err)
+        clear_working_set_limit(os.getpid())
+        self.assertTrue(set_working_set_hard_max(999999, 64)[1] != 0)  # 不存在的 PID 必须失败
+
+    def test_assign_error87_on_dead_pid_is_not_job_conflict(self) -> None:
+        """PID 已失效时 OpenProcess 返回 87——不能报成"加入作业失败"，也不能设上限。"""
+        from chanshiguan.resources import _State, JobControl
+
+        class FakeJob(JobControl):
+            def __init__(self) -> None:  # 不真的建 Job
+                self.handle = None
+
+            def assign(self, pid: int) -> tuple[bool, int]:
+                return (False, 87)
+
+        manager, logs = self._manager([rule(app="gone.exe", mem_mb=10)])
+        state = _State(gid=9, name="gone.exe", root_pid=os.getpid(), mem_bytes=10 * 1048576)
+        state.job = FakeJob()
+        keys: list[str] = []
+        real_deny = manager._deny
+
+        def spy(state_, key, detail):
+            keys.append(key)
+            real_deny(state_, key, detail)
+
+        manager._deny = spy  # type: ignore[assignment]
+        with mock.patch("chanshiguan.resources.set_working_set_hard_max", return_value=(True, 0)):
+            manager._assign(state, 999999)
+        self.assertIn("gone", keys)
+        self.assertFalse([k for k in keys if k.startswith("assign:")])
+        self.assertFalse(state.assigned)
+        self.assertFalse(state.ws_limited)
+
+    def test_unassignable_process_falls_back_to_working_set_cap(self) -> None:
+        """进不了 Job（比如已被父进程放进别的作业）时，必须退到工作集硬上限 + 降权。"""
+        from chanshiguan.resources import _State
+
+        manager, _ = self._manager([rule(app="busy.exe", mem_mb=10)])
+        state = _State(gid=3, name="busy.exe", root_pid=os.getpid(), mem_bytes=10 * 1048576)
+        state.assigned.add(os.getpid())  # 假装已在 Job，避免真的去 Assign
+        with mock.patch("chanshiguan.resources.set_working_set_hard_max", return_value=(True, 0)) as ws:
+            manager._assign(state, os.getpid())
+        ws.assert_called_once()
+        self.assertIn(os.getpid(), state.ws_limited)
+
 
 class MetricsTests(unittest.TestCase):
     """内存口径：必须取专用工作集，否则比任务管理器大出一截（看起来像读数错）。"""
