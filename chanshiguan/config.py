@@ -264,6 +264,9 @@ class ResourceRule:
     duty_period_ms: int = 400
     enabled: bool = True
     note: str = ""
+    # 规则身份：保存时生成，改名/改路径也保持不变。用于审计"这条规则到底是谁、
+    # 哪一刻被改成什么"，避免只看 app 名时把两条规则混为一谈。
+    rule_id: str = ""
 
     @staticmethod
     def from_dict(data: dict) -> "ResourceRule":
@@ -286,6 +289,7 @@ class ResourceRule:
             duty_period_ms=_num("duty_period_ms", int, 400),
             enabled=bool(data.get("enabled", True)),
             note=str(data.get("note") or ""),
+            rule_id=str(data.get("rule_id") or ""),
         )
 
     def to_dict(self) -> dict:

@@ -10,6 +10,7 @@ import argparse
 import io
 import os
 import queue
+import shutil
 import threading
 import time
 import tkinter as tk
@@ -135,6 +136,7 @@ class Dashboard:
         )
         self.events: queue.Queue[dict[str, Any]] = queue.Queue()
         self.translator = LogTranslator()
+        self._rule_fingerprint = ""
         self.records: list[tuple[str, str, str, str]] = []
         self.filter = "important"
         self._has_placeholder = False
@@ -167,6 +169,7 @@ class Dashboard:
 
         self._start_engine()
         self._start_tray()
+        self._rule_fingerprint = self._log_rules_snapshot()
 
         if start_hidden and self.tray is not None:
             self.root.withdraw()
@@ -586,6 +589,51 @@ class Dashboard:
             self._has_placeholder = True
         self.log_text.configure(state="disabled")
         self.log_text.see("1.0")
+
+    def _log_rules_snapshot(self) -> str:
+        """每次启动把"规则集合指纹 + 清单"记进库，并与上一次启动比对。
+
+        规则若在两次运行之间被动过（外部改写、从备份恢复、升级脚本失误），
+        这里会留下一条 `rules_changed`，明确写出"旧指纹/新指纹/规则清单"，
+        不再出现"重启后规则莫名其妙换了目标"却查无实据的情况。
+        """
+        from .audit import fingerprint, summary
+
+        rules = list(getattr(self.cfg, "resource_rules", []) or [])
+        current = fingerprint(rules)
+        text = summary(rules)
+        previous = None
+        try:
+            rows = self.store.by_event("rules_snapshot", 1)
+            previous = rows[0] if rows else None
+        except Exception:
+            previous = None
+        try:
+            self.store.log(
+                "rules_snapshot",
+                result=current,
+                basis="startup",
+                detail=f"{len(rules)} 条：{text}",
+            )
+            if previous and previous.get("result") and previous["result"] != current:
+                self.store.log(
+                    "rules_changed",
+                    result=current,
+                    basis="startup",
+                    detail=(
+                        f"规则集合在两次运行之间发生变化：旧 {previous['result']}（{previous.get('detail') or ''}）"
+                        f" → 新 {current}（{len(rules)} 条：{text}）"
+                    ),
+                )
+        except Exception:
+            pass
+        if previous and previous.get("result") and previous["result"] != current:
+            self._append_log(
+                f"规则集合已变化：旧 {previous['result']} → 新 {current}"
+                f"（当前 {len(rules)} 条：{text}）",
+                "warn",
+            )
+        return current
 
     def _append_log(self, text: str, level: str, category: str = "general") -> None:
         clock = time.strftime("%H:%M:%S")
@@ -1228,7 +1276,7 @@ class Dashboard:
         from . import memory as memory_tools
 
         message = memory_tools.describe(stats)
-        self._append_log(message, "ok" if stats.get("gain_mb") else "muted")
+        self._append_log(message, "good" if stats.get("gain_mb") else "muted")
         self._res_error("")
         try:
             self.res_state_label.configure(
@@ -1746,6 +1794,12 @@ class Dashboard:
     def _save_resource_rule(self) -> None:
         row = getattr(self, "_res_selected_row", {}) or {}
         app = str(row.get("app") or "").strip()
+        # 选区必须还在表里：进程退出后行会消失，此时不能用残留的"上一行"写规则
+        selection = self.res_tree.selection()
+        live = (self._res_row_by_iid.get(selection[0]) or {}) if selection else {}
+        if app and str(live.get("app") or "") != app:
+            self._res_error("选中的那一行已经刷新掉了（进程可能已退出），请重新点一行再保存")
+            return
         if not app:
             self._res_error("先点上面一行，再填数值保存——目标只认选中的那一行")
             return
@@ -1767,6 +1821,16 @@ class Dashboard:
             self._res_error("上限要落在合理范围：CPU/GPU 0–100，内存与连接数不小于 0")
             return
         duty = {"GPU 超限时冻结": "gpu", "连接超限时冻结": "net"}.get(self.res_duty_var.get(), "off")
+        # 路径定锚默认自动完成：点了哪一行，规则就锁到那一行程序所在的目录。
+        # 同名异源（各家 updater.exe）从此不会互串，也不需要用户记得点「钉住」。
+        path = self.res_path_var.get().strip()
+        if not path and str(row.get("kind") or "") != "group":
+            # 只有"单个进程/同名子簇"才自动钉目录；应用组按整棵树限，
+            # 锚到主程序目录反而会把组里跨目录的子进程漏掉。
+            exe = str(row.get("exe") or "")
+            if exe:
+                path = os.path.dirname(exe)
+                self.res_path_var.set(path)
         try:
             fresh = Config.load(self.config_path)
         except Exception as exc:
@@ -1774,7 +1838,7 @@ class Dashboard:
             return
         rule = ResourceRule(
             app=app,
-            path=self.res_path_var.get().strip(),
+            path=path,
             cpu_percent=cpu,
             mem_mb=mem,
             background=bool(self.res_bg_var.get()),
@@ -1787,9 +1851,12 @@ class Dashboard:
         if not (0 <= index < len(fresh.resource_rules)) or fresh.resource_rules[index].app != app:
             index = next((i for i, r in enumerate(fresh.resource_rules) if r.app == app), -1)
         if 0 <= index < len(fresh.resource_rules):
+            old = fresh.resource_rules[index]
+            rule.rule_id = old.rule_id or self._new_rule_id()
             fresh.resource_rules[index] = rule
             verb = "已更新"
         else:
+            rule.rule_id = self._new_rule_id()
             fresh.resource_rules.append(rule)
             index = len(fresh.resource_rules) - 1
             verb = "已保存"
@@ -1797,13 +1864,73 @@ class Dashboard:
             fresh, f"资源规则{verb}：{app} → {describe_rule(rule)}", soft=True
         ):
             return
+        # 写盘后立刻回读核对：目标、路径、上限必须与刚才保存的一模一样。
+        # 不一致说明有别的写者插了一脚（或写盘失败），直接回滚到保存前，宁可没生效也不写错人。
+        if not self._verify_rule_on_disk(rule):
+            self._restore_config_after_bad_save()
+            self._res_error(
+                f"写盘结果与所选目标不一致（应为 {app} @{path or '不限路径'}），已回滚；请重试一次"
+            )
+            self._append_log(f"规则写入校验失败，已回滚：{app}", "error")
+            return
+        self._audit_rule(f"资源规则{verb}", rule)
         # 保存后不覆盖用户输入，只把状态行改成"已生效"，1 个扫描周期内会补施加
         self._res_edit_index = index
         self._res_selected_app = app
         self.res_app_var.set(app)
         if hasattr(self, "res_state_label"):
-            self.res_state_label.configure(text=f"已保存：{app} · 1~2 秒内生效", fg=ACCENT)
+            self.res_state_label.configure(
+                text=f"已保存：{app} @{path or '不限路径'} · 1~2 秒内生效", fg=ACCENT
+            )
         self._refresh_resource_page()
+
+    @staticmethod
+    def _new_rule_id() -> str:
+        import uuid
+
+        return uuid.uuid4().hex[:8]
+
+    def _verify_rule_on_disk(self, expected: ResourceRule) -> bool:
+        """回读配置，确认刚落盘的那条规则就是我们要写的那条。"""
+        try:
+            disk = Config.load(self.config_path)
+        except Exception:
+            return False
+        for rule in disk.resource_rules:
+            if rule.app != expected.app:
+                continue
+            if rule.rule_id and expected.rule_id and rule.rule_id != expected.rule_id:
+                continue
+            return (
+                str(rule.path or "") == str(expected.path or "")
+                and int(rule.mem_mb or 0) == int(expected.mem_mb or 0)
+                and abs(float(rule.cpu_percent or 0) - float(expected.cpu_percent or 0)) < 0.05
+                and bool(rule.enabled) == bool(expected.enabled)
+            )
+        return False
+
+    def _restore_config_after_bad_save(self) -> None:
+        """把配置退回保存前的样子（Config.save 覆盖前必留 .bak）。"""
+        bak = self.config_path + ".bak"
+        try:
+            if os.path.exists(bak):
+                shutil.copy2(bak, self.config_path)
+                self.cfg = Config.load(self.config_path)
+        except Exception:
+            pass
+
+    def _audit_rule(self, action: str, rule: ResourceRule) -> None:
+        """把"谁被写成什么"落一条事件，事后可倒查（含规则 id 与路径锚点）。"""
+        detail = (
+            f"目标={rule.app} · 路径={rule.path or '不限'} · {describe_rule(rule)}"
+            f" · id={rule.rule_id or '-'}"
+        )
+        try:
+            if self.store is not None:
+                self.store.log("rule_saved", name=rule.app, path=rule.path, basis=action, detail=detail)
+        except Exception:
+            pass
+        self._append_log(f"{action}：{detail}", "good")
 
     def _delete_resource_rule(self) -> None:
         index = self._res_edit_index
