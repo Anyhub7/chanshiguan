@@ -104,7 +104,7 @@ class UnitTests(unittest.TestCase):
         self.assertEqual(policy.describe(None), "仅监测")
         text = policy.describe(rule(cpu_percent=5, mem_mb=800, background=True))
         self.assertIn("CPU≤5%", text)
-        self.assertIn("内存≤800MB", text)
+        self.assertIn("整组内存≤800MB", text)
         self.assertIn("后台优先", text)
 
     def test_duty_timing(self) -> None:
@@ -533,12 +533,50 @@ class ManagerTests(unittest.TestCase):
         from chanshiguan.resources import _State
 
         manager, _ = self._manager([rule(app="busy.exe", mem_mb=10)])
-        state = _State(gid=3, name="busy.exe", root_pid=os.getpid(), mem_bytes=10 * 1048576)
+        state = _State(
+            gid=3, name="busy.exe", root_pid=os.getpid(),
+            mem_bytes=10 * 1048576, targets=[os.getpid()],
+        )
         state.assigned.add(os.getpid())  # 假装已在 Job，避免真的去 Assign
         with mock.patch("chanshiguan.resources.set_working_set_hard_max", return_value=(True, 0)) as ws:
             manager._assign(state, os.getpid())
+            manager._rebalance_ws(state)
         ws.assert_called_once()
         self.assertIn(os.getpid(), state.ws_limited)
+
+    def test_group_budget_is_split_across_members(self) -> None:
+        """整组 200MB / 10 个进程，必须摊成每个 20MB，而不是每个都给 200MB。"""
+        from chanshiguan.resources import _State
+
+        manager, logs = self._manager([rule(app="a.exe", mem_mb=200)])
+        pids = [1000 + i for i in range(10)]
+        state = _State(gid=5, name="a.exe", root_pid=1000,
+                       mem_bytes=200 * 1048576, targets=pids)
+        with mock.patch("chanshiguan.resources.set_working_set_hard_max", return_value=(True, 0)) as ws:
+            manager._rebalance_ws(state, force=True)
+        self.assertEqual(state.ws_quota_mb, 20)
+        self.assertEqual(ws.call_count, 10)
+        self.assertEqual(len(state.ws_limited), 10)
+        self.assertIn("resource_quota", logs)
+        # 成员增加后预算要重算：200 / 11 -> 18
+        state.targets.append(1010)
+        with mock.patch("chanshiguan.resources.set_working_set_hard_max", return_value=(True, 0)):
+            manager._rebalance_ws(state)
+        self.assertEqual(state.ws_quota_mb, 18)
+
+    def test_requota_from_old_group_is_cleared(self) -> None:
+        """进程换组时必须先撤掉旧组的硬配额，否则两条规则打架。"""
+        from chanshiguan.resources import _State
+
+        manager, _ = self._manager([rule(app="a.exe", mem_mb=100)])
+        pid = 1000
+        state = _State(gid=6, name="a.exe", root_pid=pid,
+                       mem_bytes=100 * 1048576, targets=[pid], ws_limited={pid})
+        manager._states[6] = state
+        with mock.patch("chanshiguan.resources.clear_working_set_limit") as clear:
+            manager.on_member_left(6, pid)
+        clear.assert_called_once_with(pid)
+        self.assertNotIn(pid, state.ws_limited)
 
 
 class MetricsTests(unittest.TestCase):

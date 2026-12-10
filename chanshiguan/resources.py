@@ -873,6 +873,10 @@ class _State:
     assigned: set[int] = field(default_factory=set)
     # 已设了"工作集硬上限"的进程（Job 只管提交内存，这一列才是任务管理器看到的）
     ws_limited: set[int] = field(default_factory=set)
+    # 当前按整组预算分给每个成员的工作集配额（MB）；0 表示未设上限
+    ws_quota_mb: int = 0
+    # 上次重设配额的时间：唤醒、进程重组后配额可能被系统丢掉，需要周期性重钉
+    quota_at: float = 0.0
     cpu: float = 0.0
     mem_mb: float = 0.0
     disk_bps: float = 0.0
@@ -889,6 +893,7 @@ class ResourceManager:
 
     WARN_COOLDOWN = 60.0
     MAX_MEMBERS = 600
+    MIN_WS_QUOTA_MB = 16
     TRIM_MIN_GAP = 4.0
     TRIM_MAX_GAP = 60.0
     MAX_CLUSTERS = 200
@@ -918,13 +923,20 @@ class ResourceManager:
     def on_group(self, group) -> None:
         if not self.enabled or group.gid in self._states:
             return
+        # 建组时可能已经把成员一起带过来了（应用重启后重新认领的场景），
+        # 只登记 root 会让这些“老成员”永远拿不到限，直到它们再新建一个进程。
+        members = {group.root_pid}
+        try:
+            members.update(int(pid) for pid in group.members)
+        except Exception:  # pragma: no cover - 成员结构异常不影响建组
+            pass
         state = _State(
             gid=group.gid,
             name=group.root_name,
             root_pid=group.root_pid,
             kind="group",
             exe=getattr(group, "root_exe", "") or "",
-            targets=[group.root_pid],
+            targets=sorted(members),
         )
         self._states[group.gid] = state
         rule = policy.match_rule(self.rules, group.root_name, group.root_exe)
@@ -936,7 +948,8 @@ class ResourceManager:
             self.gpu.ensure_started()
         self._apply_limits(state)
         if rule.background:
-            self._soft(state, group.root_pid)
+            for pid in state.targets:
+                self._soft(state, pid)
 
     def on_member(self, group, pid: int) -> None:
         state = self._states.get(group.gid)
@@ -950,6 +963,9 @@ class ResourceManager:
             self._assign(state, pid)
         if state.rule.background:
             self._soft(state, pid)
+        if state.mem_bytes:
+            # 成员变了，整组预算要在所有成员之间重新分配
+            self._rebalance_ws(state)
 
     def on_member_left(self, gid: int, pid: int) -> None:
         """成员被拆到别的组：旧 Job 里还含它，必须重建成只剩当前成员。
@@ -961,7 +977,10 @@ class ResourceManager:
             return
         state.assigned.discard(pid)
         state.background_pids.discard(pid)
-        state.ws_limited.discard(pid)  # 上限已随进程留在旧组，新组会重设
+        if pid in state.ws_limited:
+            # 进程换了组：不主动撤，旧的硬配额会一直跟着它，新组再设也覆盖不掉
+            clear_working_set_limit(pid)
+            state.ws_limited.discard(pid)
         if pid in state.targets:
             state.targets.remove(pid)
         self.metrics.forget([pid])
@@ -1007,6 +1026,38 @@ class ResourceManager:
             self.on_group_closed(gid)
         self.throttler.clear_all()
         self.gpu.stop()
+
+    def reassert(self, groups) -> int:
+        """休眠/休眠唤醒后把配额重新钉一遍。
+
+        睡眠期间进程可能被重建（应用自己重启子进程），也可能换了 PID；
+        只靠后续 on_member 补，会漏掉已经在组里的老成员。
+        """
+        live = {g.gid: g for g in groups}
+        touched = 0
+        for gid, state in list(self._states.items()):
+            group = live.get(gid)
+            if group is not None and state.kind == "group":
+                try:
+                    members = {int(pid) for pid in group.members}
+                except Exception:  # pragma: no cover
+                    members = set()
+                members.add(group.root_pid)
+                if members != set(state.targets):
+                    state.targets = sorted(members)
+            if state.rule is None or not state.mem_bytes:
+                continue
+            self._rebalance_ws(state, force=True)
+            state.trim_at = 0.0
+            self._enforce_memory(state, state.rule, force=True)
+            touched += 1
+        if touched:
+            self._log(
+                "resource_reassert",
+                result="ok",
+                detail=f"唤醒后重设 {touched} 个组的整组配额",
+            )
+        return touched
 
     def refresh_rules(self, cfg: Config) -> None:
         """规则改动后原地换一套规则，不重启引擎、不丢已建的组。
@@ -1066,6 +1117,7 @@ class ResourceManager:
         state.ws_limited.clear()
         state.assigned.clear()
         state.cpu_rate = state.mem_bytes = 0
+        state.ws_quota_mb = 0
         self.metrics.forget([state.root_pid])
 
     def release_all(self) -> int:
@@ -1122,6 +1174,7 @@ class ResourceManager:
                 exe=getattr(info, "exe", "") or "",
                 system=_under_windows(str(getattr(info, "exe", "") or "")),
                 protected=protected,
+                targets=[pid],
             )
             self._states[key] = state
             if protected:
@@ -1248,6 +1301,8 @@ class ResourceManager:
         state.job = job
         for pid in (state.targets or [state.root_pid]):
             self._assign(state, pid)
+        if mem_bytes:
+            self._rebalance_ws(state)
         self._log(
             "resource_applied",
             gid=state.gid,
@@ -1258,12 +1313,10 @@ class ResourceManager:
 
     def _assign(self, state: _State, pid: int) -> None:
         if state.job is None or pid in state.assigned:
-            self._pin_working_set(state, pid)
             return
         ok, err = state.job.assign(pid)
         if ok:
             state.assigned.add(pid)
-            self._pin_working_set(state, pid)
             return
         # 87 = ERROR_INVALID_PARAMETER：最常见的是 OpenProcess 时进程已经退出
         # （PID 失效），并不是"作业冲突"。别把它报成吓人的"加入作业失败"。
@@ -1282,33 +1335,92 @@ class ResourceManager:
             ok2, err2 = state.job.assign(pid)
             if ok2:
                 state.assigned.add(pid)
-                self._pin_working_set(state, pid)
                 return
         # 进不了 Job 的进程，至少把"任务管理器里的内存"钉住 + 降权
-        self._pin_working_set(state, pid)
         self._soft(state, pid)
 
-    def _pin_working_set(self, state: _State, pid: int) -> None:
-        """给目标进程设工作集硬上限：让任务管理器里的"内存"也不许超过设定值。
+    def _budget_key(self, state: _State):
+        """同一条规则管到的所有进程共享一份预算。
 
-        只在规则确实写了内存上限时做，且每个进程只设一次。
+        微信退出后 AppEx 会变成 11 个没有父进程的独立进程，界面上是一行
+        "WeChatAppEx.exe (11)"；如果每个进程各给 200MB，整组能涨到 2GB。
+        预算必须按规则去重统计，而不是按"状态"统计。
         """
-        if not state.mem_bytes or pid in state.ws_limited:
+        rule = state.rule
+        if rule is None:
+            return None
+        return (
+            rule.app.strip().lower(),
+            (rule.path or "").strip().lower(),
+            int(rule.mem_mb or 0),
+            float(rule.cpu_percent or 0),
+            bool(rule.background),
+        )
+
+    def _budget_pids(self, state: _State) -> set[int]:
+        key = self._budget_key(state)
+        pids: set[int] = set()
+        if key is None:
+            return set(state.targets or [state.root_pid])
+        pids.update(state.targets or [state.root_pid])
+        for other in self._states.values():
+            if other.rule is None or self._budget_key(other) != key:
+                continue
+            pids.update(other.targets or [other.root_pid])
+        return pids
+
+    def _quota_mb(self, state: _State) -> int:
+        """把整组内存上限摊到每个成员头上的工作集硬配额。
+
+        任务管理器那列"内存"加起来才是用户看到的整组占用，所以上限必须按组算；
+        单个进程的 Job 提交上限管不到"11 个进程各占 100MB"这种情况。
+        """
+        cap_mb = int(state.mem_bytes // 1048576)
+        if cap_mb <= 0:
+            return 0
+        count = max(1, len(self._budget_pids(state)))
+        share = cap_mb // count
+        # 摊到每个进程后至少要能跑起来，否则一个 8MB 的壳也会被压到卡死
+        return max(self.MIN_WS_QUOTA_MB, share)
+
+    def _rebalance_ws(self, state: _State, force: bool = False) -> None:
+        if not state.mem_bytes:
+            if state.ws_limited:
+                for pid in list(state.ws_limited):
+                    clear_working_set_limit(pid)
+                state.ws_limited.clear()
+            state.ws_quota_mb = 0
             return
-        mb = int(state.mem_bytes // 1048576)
-        if mb <= 0:
+        quota = self._quota_mb(state)
+        if not force and quota == state.ws_quota_mb and len(state.ws_limited) >= len(state.targets):
             return
-        ok, err = set_working_set_hard_max(pid, mb)
-        if ok:
-            state.ws_limited.add(pid)
+        for pid in list(state.ws_limited):
+            if pid not in state.targets:
+                clear_working_set_limit(pid)
+                state.ws_limited.discard(pid)
+        applied = 0
+        for pid in state.targets:
+            ok, err = set_working_set_hard_max(pid, quota)
+            if ok:
+                state.ws_limited.add(pid)
+                applied += 1
+            elif psutil.pid_exists(pid):
+                self._deny(state, f"ws:{err}", f"工作集上限设置失败（错误码 {err}）")
+        changed = quota != state.ws_quota_mb
+        state.ws_quota_mb = quota
+        state.quota_at = time.time()
+        if not changed:
             return
-        try:
-            alive = psutil.pid_exists(pid)
-        except Exception:
-            alive = True
-        if not alive:
-            return
-        self._deny(state, f"ws:{err}", f"工作集上限设置失败（错误码 {err}），继续按周期回收")
+        self._log(
+            "resource_quota",
+            gid=state.gid,
+            name=state.name,
+            result="quota",
+            detail=(
+                f"整组上限 {int(state.mem_bytes // 1048576)}MB，同名进程 "
+                f"{len(self._budget_pids(state))} 个，每个工作集≤{quota}MB，本状态已设 {applied} 个"
+            ),
+        )
 
     def _soft(self, state: _State, pid: int) -> None:
         if pid in state.background_pids:
@@ -1435,7 +1547,7 @@ class ResourceManager:
                     f"连接数 {state.conns}，超过 {rule.net_warn_conns} 告警线")
         self._update_duty(state)
 
-    def _enforce_memory(self, state: _State, rule) -> None:
+    def _enforce_memory(self, state: _State, rule, force: bool = False) -> None:
         """内存超上限就回收工作集，让"内存"列真正掉下来。
 
         Job 的硬限只能挡住继续增长，而且 Chromium 一类自带作业的进程根本加不进
@@ -1444,16 +1556,25 @@ class ResourceManager:
         """
         if not rule.mem_mb:
             return
-        if state.mem_mb <= rule.mem_mb:
+        now = time.time()
+        cap_mb = int(rule.mem_mb)
+        if state.mem_bytes:
+            quota = self._quota_mb(state)
+            # 成员变了、配额旧了、或者休眠唤醒后进程换了对象，都要重设一遍。
+            # 15 秒一次兜底：Windows 在内存压力/唤醒后可能把硬配额抹掉，不重钉就会"自己失效"。
+            stale = (now - state.quota_at) > 15.0 if state.quota_at else True
+            if force or stale or quota != state.ws_quota_mb or len(state.ws_limited) < len(state.targets):
+                self._rebalance_ws(state, force=True)
+        if state.mem_mb <= cap_mb:
             state.trim_gap = 0.0
             state.warn.discard("mem")
             return
         state.warn.add("mem")
         now = time.time()
-        if now < state.trim_at:
+        if not force and now < state.trim_at:
             return
         trimmed = 0
-        for pid in (state.targets or [state.root_pid])[:64]:
+        for pid in (state.targets or [state.root_pid])[: self.MAX_MEMBERS]:
             if trim_working_set(pid):
                 trimmed += 1
         gap = state.trim_gap or self.TRIM_MIN_GAP
@@ -1464,14 +1585,16 @@ class ResourceManager:
         if now - self._warn_at.get(token, 0.0) < self.WARN_COOLDOWN:
             return
         self._warn_at[token] = now
+        quota = state.ws_quota_mb
         self._log(
             "resource_trim",
             gid=state.gid,
             name=state.name,
             result="trim",
             detail=(
-                f"内存 {state.mem_mb:.0f}MB 超过 {rule.mem_mb}MB 上限，"
-                f"已回收 {trimmed} 个进程的工作集（{gap:g} 秒后再看是否需要再回收）"
+                f"整组 {state.mem_mb:.0f}MB 超过 {cap_mb}MB 上限，"
+                f"每个工作集≤{quota}MB，已回收 {trimmed}/{len(state.targets)} 个进程"
+                f"（{gap:g} 秒后再看是否需要再回收）"
             ),
         )
 

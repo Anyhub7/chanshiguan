@@ -128,10 +128,19 @@ class Engine:
             detail=f"pid={self.self_pid}",
         )
         try:
+            last_wall = time.time()
             while not self._stop.is_set():
                 began = time.perf_counter()
                 try:
                     self.scan_once()
+                    # 睡眠/休眠时主循环被冻结，唤醒后墙上时钟会跳一大截。
+                    # 这一段空档正好是"限制看起来失效"的窗口，起来后立刻重钉一遍。
+                    gap = time.time() - last_wall
+                    if gap > 15.0 and self.resources is not None:
+                        with self._lock:
+                            live = list(self.groups.values())
+                        self.resources.reassert(live)
+                    last_wall = time.time()
                 except Exception:  # 单轮异常不允许打断整体监护
                     self.log(
                         "internal_error",
