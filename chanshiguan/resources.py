@@ -1845,6 +1845,7 @@ class ResourceManager:
                     "targets": len(state.targets),
                     "trimmed": state.trimmed,
                     "rule_app": rule.app if rule else "",
+                    "rule_path": rule.path if rule else "",
                     "cpu": state.cpu,
                     "mem_mb": state.mem_mb,
                     "disk_bps": state.disk_bps,

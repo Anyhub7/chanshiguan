@@ -2072,7 +2072,7 @@ class Dashboard:
         tk.Label(parent, text=label, bg=CARD, fg=MUTED, font=font(9), anchor="w").grid(
             row=row, column=col, sticky="w", padx=(0, 6), pady=3
         )
-        tk.Entry(
+        entry = tk.Entry(
             parent,
             textvariable=var,
             bg=BG,
@@ -2082,7 +2082,33 @@ class Dashboard:
             bd=0,
             width=width,
             font=font(9),
-        ).grid(row=row, column=col + 1, sticky="w", ipady=4, padx=(0, 20), pady=3)
+        )
+        entry.grid(row=row, column=col + 1, sticky="w", ipady=4, padx=(0, 20), pady=3)
+        entry.bind("<KeyRelease>", lambda _e: self._res_recheck_error())
+
+    @staticmethod
+    def _path_key(path: Any) -> str:
+        text = str(path or "").strip()
+        return os.path.normcase(os.path.normpath(text)).lower() if text else ""
+
+    def _res_recheck_error(self) -> None:
+        """改数字后立刻重新判一遍，条件满足了就把旧提示撤掉（不给用户看僵尸报错）。"""
+        label = getattr(self, "res_error", None)
+        if label is None or not str(label.cget("text") or "").strip():
+            return
+        try:
+            mem_raw = float(self.res_mem_var.get().strip() or "0")
+            values = [
+                float(self.res_cpu_var.get().strip() or "0"),
+                float(self.res_gpu_var.get().strip() or "0"),
+                float(self.res_net_var.get().strip() or "0"),
+            ]
+        except ValueError:
+            return
+        if 0 < mem_raw < 1:
+            return
+        if all(0 <= v <= 100 for v in (values[0], values[1])) and values[2] >= 0 and mem_raw >= 0:
+            self._res_error("")
 
     def _refresh_resource_page(self) -> None:
         if not hasattr(self, "res_tree"):
@@ -2104,9 +2130,14 @@ class Dashboard:
                 state = {}
 
         rows: list[dict[str, Any]] = list(state.get("rows") or [])
-        seen_rules = {row.get("rule_app") for row in rows if row.get("rule_app")}
+        seen_rules = {
+            (str(row.get("rule_app") or "").lower(), self._path_key(row.get("rule_path")))
+            for row in rows
+            if row.get("rule_app")
+        }
         for index, rule in enumerate(self.cfg.resource_rules):
-            if rule.app in seen_rules:
+            # 同名不同路径的两条规则要各自成行，不能只认名字
+            if (rule.app.lower(), self._path_key(rule.path)) in seen_rules:
                 continue
             rows.append(
                 {
@@ -2114,6 +2145,7 @@ class Dashboard:
                     "kind": "rule",
                     "app": rule.app,
                     "rule_app": rule.app,
+                    "rule_path": rule.path,
                     "constraint": describe_rule(rule),
                     "warn": [],
                     "throttling": False,
@@ -2122,10 +2154,11 @@ class Dashboard:
                 }
             )
 
-        # 搜不到时补一层"系统里真实在跑、但还没纳管"的进程：
-        # 组内单个子进程（如 wetype_update）平时并不单列，不补这一层就永远设不了上限。
+        # 搜索时始终补一层"系统里真实在跑、但表里没有"的进程：
+        # 同名不同路径的更新器、组内单个子进程都可能不单列，不补就永远设不了上限。
         search_now = self.res_filter_var.get().strip().lower() if hasattr(self, "res_filter_var") else ""
-        if search_now and not any(search_now in str(r.get("app") or "").lower() for r in rows):
+        if search_now:
+            listed_pids = {int(r.get("pid") or 0) for r in rows if r.get("pid")}
             try:
                 import psutil
 
@@ -2133,7 +2166,8 @@ class Dashboard:
                 for proc in psutil.process_iter(["pid", "name", "exe"]):
                     info = proc.info
                     name = str(info.get("name") or "")
-                    if not name or search_now not in name.lower():
+                    pid = info.get("pid")
+                    if not name or search_now not in name.lower() or pid in listed_pids:
                         continue
                     try:
                         mem_mb = proc.memory_info().rss / 1048576
@@ -2168,7 +2202,7 @@ class Dashboard:
             if row.get("kind") != "proc":
                 combined.append(row)
                 continue
-            key = str(row.get("app") or "").lower()
+            key = (str(row.get("app") or "").lower(), self._path_key(row.get("exe")))
             bucket = merged.get(key)
             if bucket is None:
                 bucket = dict(row)
@@ -2411,13 +2445,19 @@ class Dashboard:
             app = str(values[0]).lstrip("· ▣").strip() if values else ""
         if not app:
             return
-        if app == self._res_selected_app and self.res_app_var.get().strip() == app:
+        row_path = row.get("rule_path") or (
+            os.path.dirname(str(row.get("exe") or "")) if row.get("exe") else ""
+        )
+        key = (app, self._path_key(row_path))
+        if key == getattr(self, "_res_selected_key", None) and self.res_app_var.get().strip() == app:
             return  # 刷新导致的重选，不覆盖正在编辑的输入
+        self._res_selected_key = key
         self._res_selected_app = app
         self._res_selected_row = row
         rule_index = -1
         for index, rule in enumerate(self.cfg.resource_rules):
-            if rule.app == app:
+            # 同名不同路径是两条规则，按路径区分才不会串到另一个更新器
+            if rule.app == app and self._path_key(rule.path) == self._path_key(row_path):
                 rule_index = index
                 break
         self._fill_res_editor(rule_index, app, str(row.get("exe") or ""))
@@ -2560,8 +2600,14 @@ class Dashboard:
             enabled=bool(self.res_enabled_var.get()),
         )
         index = self._res_edit_index
-        if not (0 <= index < len(fresh.resource_rules)) or fresh.resource_rules[index].app != app:
-            index = next((i for i, r in enumerate(fresh.resource_rules) if r.app == app), -1)
+        def _same_app_path(item: ResourceRule) -> bool:
+            return item.app == app and self._path_key(item.path) == self._path_key(path)
+
+        if not (0 <= index < len(fresh.resource_rules)) or not _same_app_path(
+            fresh.resource_rules[index]
+        ):
+            # 同名不同路径是两条独立规则（两个不同目录的 updater.exe），不能互相覆盖
+            index = next((i for i, r in enumerate(fresh.resource_rules) if _same_app_path(r)), -1)
         if 0 <= index < len(fresh.resource_rules):
             old = fresh.resource_rules[index]
             rule.rule_id = old.rule_id or self._new_rule_id()
@@ -2589,6 +2635,7 @@ class Dashboard:
         # 保存后不覆盖用户输入，只把状态行改成"已生效"，1 个扫描周期内会补施加
         self._res_edit_index = index
         self._res_selected_app = app
+        self._res_selected_key = (app, self._path_key(path))
         self.res_app_var.set(app)
         if hasattr(self, "res_state_label"):
             self.res_state_label.configure(
@@ -2610,6 +2657,8 @@ class Dashboard:
             return False
         for rule in disk.resource_rules:
             if rule.app != expected.app:
+                continue
+            if self._path_key(rule.path) != self._path_key(expected.path):
                 continue
             if rule.rule_id and expected.rule_id and rule.rule_id != expected.rule_id:
                 continue
