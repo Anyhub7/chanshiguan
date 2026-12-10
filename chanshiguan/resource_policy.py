@@ -117,6 +117,8 @@ def describe(rule: ResourceRule | None) -> str:
         parts.append(f"连接>{rule.net_warn_conns}告警")
     if rule.duty_when != "off":
         parts.append(f"{DUTY_LABELS.get(rule.duty_when, rule.duty_when)}(实验)")
+    if getattr(rule, "block_run", False):
+        parts.append("禁止运行")
     return " · ".join(parts) if parts else "仅监测"
 
 

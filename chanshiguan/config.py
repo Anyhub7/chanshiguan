@@ -256,6 +256,8 @@ class ResourceRule:
     mem_mb: int = 0
     # 内存充裕时是否允许放开这条内存上限（紧张时自动恢复）。False＝始终压住
     relax_ok: bool = True
+    # 禁止运行：命中即结束进程（适用无法关闭自动更新的更新器）
+    block_run: bool = False
     # EcoQoS + BELOW_NORMAL：降低 CPU/磁盘/GPU 调度权重，不冻结、不卡界面
     background: bool = True
     gpu_warn_percent: float = 0.0
@@ -284,6 +286,7 @@ class ResourceRule:
             cpu_percent=_num("cpu_percent", float, 0.0),
             mem_mb=_num("mem_mb", int, 0),
             relax_ok=bool(data.get("relax_ok", True)),
+            block_run=bool(data.get("block_run", False)),
             background=bool(data.get("background", True)),
             gpu_warn_percent=_num("gpu_warn_percent", float, 0.0),
             net_warn_conns=_num("net_warn_conns", int, 0),

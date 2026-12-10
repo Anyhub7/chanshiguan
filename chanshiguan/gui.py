@@ -1580,6 +1580,7 @@ class Dashboard:
         self.res_duty_var = tk.StringVar(value="不冻结")
         self.res_bg_var = tk.BooleanVar(value=True)
         self.res_relax_var = tk.BooleanVar(value=True)
+        self.res_block_var = tk.BooleanVar(value=False)
         self.res_enabled_var = tk.BooleanVar(value=True)
 
         head = tk.Frame(editor, bg=CARD)
@@ -1706,7 +1707,12 @@ class Dashboard:
             bd=0,
         )
         duty.pack(side="left", padx=(6, 12))
-        for var, label in ((self.res_relax_var, "允许放开"), (self.res_bg_var, "降权"), (self.res_enabled_var, "启用")):
+        for var, label in (
+            (self.res_relax_var, "允许放开"),
+            (self.res_block_var, "禁止运行"),
+            (self.res_bg_var, "降权"),
+            (self.res_enabled_var, "启用"),
+        ):
             tk.Checkbutton(
                 foot,
                 text=label,
@@ -1722,7 +1728,7 @@ class Dashboard:
             ).pack(side="left", padx=(0, 12))
         self.res_hint = tk.Label(
             editor,
-            text="0＝不限；允许放开＝内存宽裕时解限，紧张时自动恢复",
+            text="0＝不限；允许放开＝宽裕时解限；禁止运行＝出现即结束",
             bg=CARD,
             fg=MUTED,
             font=font(8),
@@ -2431,6 +2437,7 @@ class Dashboard:
             self.res_net_var.set(str(rule.net_warn_conns))
             self.res_bg_var.set(rule.background)
             self.res_relax_var.set(getattr(rule, "relax_ok", True))
+            self.res_block_var.set(getattr(rule, "block_run", False))
             self.res_enabled_var.set(rule.enabled)
             self.res_duty_var.set(
                 {"gpu": "GPU 超限时冻结", "net": "连接超限时冻结"}.get(rule.duty_when, "不冻结")
@@ -2446,6 +2453,7 @@ class Dashboard:
             self.res_net_var.set("0")
             self.res_bg_var.set(True)
             self.res_relax_var.set(True)
+            self.res_block_var.set(False)
             self.res_enabled_var.set(True)
             self.res_duty_var.set("不冻结")
             if hasattr(self, "res_state_label"):
@@ -2544,6 +2552,7 @@ class Dashboard:
             cpu_percent=cpu,
             mem_mb=mem,
             relax_ok=bool(self.res_relax_var.get()),
+            block_run=bool(self.res_block_var.get()),
             background=bool(self.res_bg_var.get()),
             gpu_warn_percent=gpu,
             net_warn_conns=net,
@@ -2610,6 +2619,7 @@ class Dashboard:
                 and abs(float(rule.cpu_percent or 0) - float(expected.cpu_percent or 0)) < 0.05
                 and bool(rule.enabled) == bool(expected.enabled)
                 and bool(getattr(rule, "relax_ok", True)) == bool(getattr(expected, "relax_ok", True))
+                and bool(getattr(rule, "block_run", False)) == bool(getattr(expected, "block_run", False))
             )
         return False
 

@@ -889,6 +889,8 @@ class _State:
     warn: set[str] = field(default_factory=set)
     throttling: bool = False
     throttled: float = 0.0
+    # 上次"禁止运行"执行时间：避免每秒重复结束、日志刷屏
+    block_at: float = 0.0
 
 
 class ResourceManager:
@@ -1305,6 +1307,37 @@ class ResourceManager:
 
     # ---------- 施限 ----------
 
+    def _block(self, state: _State) -> None:
+        """规则要求"禁止运行"：结束命中进程（优雅优先，失败再强杀）。
+
+        很多更新器退出后会被主程序重新拉起，所以这里不承诺"永久阻断"，
+        只保证它活不过一个采样周期；每次执行间隔 60 秒，日志不刷屏。
+        """
+        now = time.time()
+        if now - state.block_at < 60.0:
+            return
+        state.block_at = now
+        killed = 0
+        for pid in list(state.targets):
+            try:
+                proc = psutil.Process(pid)
+                proc.terminate()
+                try:
+                    proc.wait(timeout=2)
+                except psutil.TimeoutExpired:
+                    proc.kill()
+                killed += 1
+            except (psutil.NoSuchProcess, psutil.AccessDenied, OSError):
+                continue
+        if killed:
+            self._log(
+                "resource_blocked",
+                gid=state.gid,
+                name=state.name,
+                result="blocked",
+                detail=f"按规则结束 {killed} 个进程",
+            )
+
     def _apply_limits(self, state: _State, with_memory: bool = True) -> None:
         rule = state.rule
         if rule is None:
@@ -1639,6 +1672,9 @@ class ResourceManager:
     def _evaluate(self, state: _State) -> None:
         rule = state.rule
         if rule is None:
+            return
+        if getattr(rule, "block_run", False) and not state.protected:
+            self._block(state)
             return
         if rule.mem_mb and self.adaptive and getattr(rule, "relax_ok", True):
             if self._pressure and state.relaxed:
