@@ -1239,8 +1239,15 @@ class ResourceManager:
                     continue
                 buckets.setdefault(name, []).append(pid)
             for name, pids in buckets.items():
-                if len(pids) < 2 or len(live) >= self.MAX_CLUSTERS:
+                if len(live) >= self.MAX_CLUSTERS:
                     continue
+                if len(pids) < 2:
+                    # 单个成员默认并到主进程行；但如果它已经被规则点名，就必须单列，
+                    # 否则"设了上限却搜不到这个进程、也没法再改"。
+                    info = procs.get(pids[0])
+                    exe = str(getattr(info, "exe", "") or "") if info else ""
+                    if policy.match_rule(self.rules, name, exe) is None:
+                        continue
                 key = (group.gid, name)
                 gid = self._cluster_gids.get(key)
                 if gid is None:

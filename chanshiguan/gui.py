@@ -2116,6 +2116,45 @@ class Dashboard:
                 }
             )
 
+        # 搜不到时补一层"系统里真实在跑、但还没纳管"的进程：
+        # 组内单个子进程（如 wetype_update）平时并不单列，不补这一层就永远设不了上限。
+        search_now = self.res_filter_var.get().strip().lower() if hasattr(self, "res_filter_var") else ""
+        if search_now and not any(search_now in str(r.get("app") or "").lower() for r in rows):
+            try:
+                import psutil
+
+                added = 0
+                for proc in psutil.process_iter(["pid", "name", "exe"]):
+                    info = proc.info
+                    name = str(info.get("name") or "")
+                    if not name or search_now not in name.lower():
+                        continue
+                    try:
+                        mem_mb = proc.memory_info().rss / 1048576
+                    except Exception:
+                        mem_mb = 0.0
+                    rows.append(
+                        {
+                            "gid": None,
+                            "kind": "proc",
+                            "pid": info.get("pid"),
+                            "app": name,
+                            "exe": str(info.get("exe") or ""),
+                            "mem_mb": mem_mb,
+                            "constraint": "未纳管",
+                            "rule_app": "",
+                            "warn": [],
+                            "throttling": False,
+                            "idle": False,
+                            "unmanaged": True,
+                        }
+                    )
+                    added += 1
+                    if added >= 30:
+                        break
+            except Exception:
+                pass
+
         # 同名独立进程合并成一行：同一个软件被拆成好几条会跟任务管理器对不上
         merged: dict[str, dict[str, Any]] = {}
         combined: list[dict[str, Any]] = []

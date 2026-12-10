@@ -534,6 +534,30 @@ class ManagerTests(unittest.TestCase):
         clusters = [s for s in manager._states.values() if s.kind == "cluster"]
         self.assertEqual(clusters, [])
 
+    def test_single_child_with_rule_gets_its_own_row(self) -> None:
+        """组内只有一个成员，但规则点名了它，必须单列——否则"搜不到、改不了"。"""
+        from types import SimpleNamespace
+
+        manager, _logs = self._manager([rule(app="wetype_update.exe")])
+        own = os.getpid()
+        group = SimpleNamespace(
+            gid=4,
+            root_name="Weixin.exe",
+            root_exe=r"D:\Weixin.exe",
+            root_pid=own,
+            members={own, 2101},
+            status="active",
+        )
+        procs = {
+            own: SimpleNamespace(pid=own, name="Weixin.exe", exe=r"D:\Weixin.exe", ppid=1),
+            2101: SimpleNamespace(pid=2101, name="wetype_update.exe",
+                                  exe=r"D:\WeType\wetype_update.exe", ppid=own),
+        }
+        manager.tick({4: group}, procs, now=time.time())
+        clusters = [s for s in manager._states.values() if s.kind == "cluster"]
+        self.assertEqual(len(clusters), 1)
+        self.assertEqual(clusters[0].name, "wetype_update.exe")
+
     def test_memory_over_limit_trims_with_backoff(self) -> None:
         """内存超上限要真的回收工作集（这是唯一能让读数掉下来的手段），且退避不狂刷。"""
         from chanshiguan.resources import _State
