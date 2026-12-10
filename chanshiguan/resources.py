@@ -15,6 +15,7 @@
 from __future__ import annotations
 
 import ctypes
+import os
 import re
 import threading
 import time
@@ -877,6 +878,8 @@ class _State:
     ws_quota_mb: int = 0
     # 上次重设配额的时间：唤醒、进程重组后配额可能被系统丢掉，需要周期性重钉
     quota_at: float = 0.0
+    # True＝内存充裕，已主动放开该组的内存上限（CPU 上限仍在）
+    relaxed: bool = False
     cpu: float = 0.0
     mem_mb: float = 0.0
     disk_bps: float = 0.0
@@ -917,6 +920,11 @@ class ResourceManager:
         self._gpu_wanted = False
         self._cluster_gids: dict[tuple[int, str], int] = {}
         self._cluster_seq = -1000
+        # 内存自适应：充裕时放开上限，紧张时收紧
+        self.adaptive = bool(getattr(cfg, "memory_adaptive", True))
+        self._pressure = False
+        self._pressure_at = 0.0
+        self._next_auto_free = 0.0
 
     # ---------- 生命周期 ----------
 
@@ -946,7 +954,19 @@ class ResourceManager:
         if policy.needs_gpu(rule):
             self._gpu_wanted = True
             self.gpu.ensure_started()
-        self._apply_limits(state)
+        if self.adaptive and not self._pressure and rule.mem_mb:
+            # 建组时整机就宽松：直接从"已放开内存"起步，不用先压一下再撤
+            state.relaxed = True
+            self._apply_limits(state, with_memory=False)
+            self._log(
+                "resource_relax",
+                gid=state.gid,
+                name=state.name,
+                result="relaxed",
+                detail=f"建组时内存充裕，暂不设 {int(rule.mem_mb)}MB 上限（CPU 限照常）",
+            )
+        else:
+            self._apply_limits(state)
         if rule.background:
             for pid in state.targets:
                 self._soft(state, pid)
@@ -963,7 +983,7 @@ class ResourceManager:
             self._assign(state, pid)
         if state.rule.background:
             self._soft(state, pid)
-        if state.mem_bytes:
+        if state.mem_bytes and not state.relaxed:
             # 成员变了，整组预算要在所有成员之间重新分配
             self._rebalance_ws(state)
 
@@ -1045,7 +1065,7 @@ class ResourceManager:
                 members.add(group.root_pid)
                 if members != set(state.targets):
                     state.targets = sorted(members)
-            if state.rule is None or not state.mem_bytes:
+            if state.rule is None or not state.mem_bytes or state.relaxed:
                 continue
             self._rebalance_ws(state, force=True)
             state.trim_at = 0.0
@@ -1278,14 +1298,30 @@ class ResourceManager:
 
     # ---------- 施限 ----------
 
-    def _apply_limits(self, state: _State) -> None:
+    def _apply_limits(self, state: _State, with_memory: bool = True) -> None:
         rule = state.rule
         if rule is None:
             return
-        cpu_rate, mem_bytes = policy.limits(rule)
-        state.cpu_rate, state.mem_bytes = cpu_rate, mem_bytes
+        cpu_rate, mem_full = policy.limits(rule)
+        state.cpu_rate, state.mem_bytes = cpu_rate, mem_full
+        if mem_full and self.adaptive:
+            # 内存充裕时只挂 CPU 限；紧张时才把内存上限也挂上
+            with_memory = self._pressure
+            state.relaxed = not with_memory
+        mem_bytes = mem_full if with_memory else 0
+        if not with_memory:
+            self._release_ws(state)
+        # 只有内存规则、且当前处于放开状态：撤完配额就结束，不必建空 Job
         if not (cpu_rate or mem_bytes):
+            if state.job is not None:
+                state.job.close()
+                state.job = None
+                state.assigned.clear()
             return
+        if state.job is not None:
+            state.job.close()
+            state.job = None
+            state.assigned.clear()
         # 不做"非管理员直接放弃"：把同一个用户自己的进程放进 Job 不需要提权，
         # 真正缺权限时 AssignProcessToJobObject 会返回 5，按结果如实记录即可。
         try:
@@ -1308,8 +1344,25 @@ class ResourceManager:
             gid=state.gid,
             name=state.name,
             result="applied",
-            detail=policy.describe(rule),
+            detail=policy.describe(rule) if with_memory else f"{policy.describe(rule)}（内存上限已放开）",
         )
+
+    def _release_ws(self, state: _State) -> None:
+        for pid in list(state.ws_limited):
+            clear_working_set_limit(pid)
+        state.ws_limited.clear()
+        state.ws_quota_mb = 0
+        state.quota_at = 0.0
+
+    def _relax(self, state: _State) -> None:
+        """内存充裕：撤掉内存硬限，只保留 CPU 限。"""
+        state.relaxed = True
+        self._apply_limits(state, with_memory=False)
+
+    def _tighten(self, state: _State) -> None:
+        """内存紧张：恢复整组内存上限。"""
+        state.relaxed = False
+        self._apply_limits(state, with_memory=True)
 
     def _assign(self, state: _State, pid: int) -> None:
         if state.job is None or pid in state.assigned:
@@ -1473,8 +1526,50 @@ class ResourceManager:
         if now >= self._next_net:
             self._next_net = now + self.cfg.resource_net_sample_seconds
             self._sample_net(states)
+        self._update_pressure(now)
         for state in states:
             self._evaluate(state)
+
+    def _update_pressure(self, now: float) -> None:
+        """整机内存紧张/宽松判定（带回差，避免临界点反复收放）。"""
+        if not self.adaptive:
+            return
+        try:
+            percent = float(psutil.virtual_memory().percent)
+        except Exception:  # pragma: no cover - 读数失败时维持现状
+            return
+        enter = float(getattr(self.cfg, "memory_pressure_enter_percent", 85.0))
+        leave = float(getattr(self.cfg, "memory_pressure_exit_percent", 75.0))
+        before = self._pressure
+        if percent >= enter:
+            self._pressure = True
+        elif percent <= leave:
+            self._pressure = False
+        if self._pressure != before:
+            self._pressure_at = now
+            self._log(
+                "memory_state",
+                result="tight" if self._pressure else "relaxed",
+                detail=(
+                    f"整机内存占用 {percent:.0f}%，"
+                    + ("进入紧张，恢复内存上限" if self._pressure else "回到宽松，放开内存上限")
+                ),
+            )
+        if self._pressure and bool(getattr(self.cfg, "memory_auto_free", True)):
+            self._auto_free(now)
+
+    def _auto_free(self, now: float) -> None:
+        interval = int(getattr(self.cfg, "memory_auto_free_interval_seconds", 300) or 300)
+        if now < self._next_auto_free:
+            return
+        self._next_auto_free = now + interval
+        try:
+            from . import memory  # 延迟导入：memory 反向依赖 resources，避免循环
+
+            stats = memory.reclaim(skip_pids=[os.getpid()], purge=True)
+            self._log("memory_autofree", result="ok", detail=memory.describe(stats))
+        except Exception as exc:  # pragma: no cover - 自动腾内存失败不影响限制
+            self._log("memory_autofree", result="error", detail=str(exc)[:200])
 
     def _sample(self, active: list, now: float) -> None:
         mapping: list[tuple[int, int]] = []
@@ -1538,9 +1633,31 @@ class ResourceManager:
         rule = state.rule
         if rule is None:
             return
+        if rule.mem_mb and self.adaptive:
+            if self._pressure and state.relaxed:
+                self._tighten(state)
+                self._log(
+                    "resource_tighten",
+                    gid=state.gid,
+                    name=state.name,
+                    result="tight",
+                    detail=f"内存紧张，恢复 {int(rule.mem_mb)}MB 上限",
+                )
+            elif not self._pressure and not state.relaxed:
+                self._relax(state)
+                if state.gid > 0:
+                    # 同名实例（负 gid 的 cluster/proc）逐个放开，只记一条主线日志
+                    self._log(
+                        "resource_relax",
+                        gid=state.gid,
+                        name=state.name,
+                        result="relaxed",
+                        detail=f"内存充裕，放开 {int(rule.mem_mb)}MB 上限（CPU 上限保留）",
+                    )
         self._check(state, "cpu", state.cpu, rule.cpu_percent,
                     f"CPU 用到 {state.cpu:.1f}%，超过 {rule.cpu_percent:g}% 上限")
-        self._enforce_memory(state, rule)
+        if not state.relaxed:
+            self._enforce_memory(state, rule)
         self._check(state, "gpu", state.gpu, rule.gpu_warn_percent,
                     f"显卡占用 {state.gpu:.0f}%，超过 {rule.gpu_warn_percent:g}% 告警线")
         self._check(state, "net", state.conns, rule.net_warn_conns,
@@ -1691,7 +1808,9 @@ class ResourceManager:
                     "gpu": state.gpu,
                     "conns": state.conns,
                     "members": state.members,
-                    "constraint": policy.describe(rule),
+                    "constraint": policy.describe(rule)
+                    + ("（内存充裕，已放开）" if state.relaxed else ""),
+                    "relaxed": state.relaxed,
                     "warn": sorted(state.warn),
                     "throttling": state.throttling,
                     "throttled": total_throttled,

@@ -305,6 +305,7 @@ class ManagerTests(unittest.TestCase):
                 self.closed = True
 
         manager, _ = self._manager([rule(app="Heavy.exe", mem_mb=50)])
+        manager.adaptive = False
         own = os.getpid()
         procs = {own: SimpleNamespace(pid=own, name="Heavy.exe", exe=r"E:\Heavy\Heavy.exe", ppid=1)}
         with mock.patch("chanshiguan.resources.JobControl", _FakeJob):
@@ -318,7 +319,46 @@ class ManagerTests(unittest.TestCase):
         self.assertEqual(state.assigned, set())
         self.assertEqual(manager.snapshot()["controlled"], 0)
 
-    def test_refresh_rules_reapplies_without_restart(self) -> None:
+    def test_memory_adaptive_relaxes_when_roomy_and_tightens_under_pressure(self) -> None:
+        """内存充裕时放开内存上限（不留 Job 内存限），紧张时立刻恢复。"""
+        from unittest import mock
+
+        from chanshiguan.resources import _State
+
+        class _FakeJob:
+            def apply(self, cpu_rate: int, mem_total_bytes: int) -> tuple[bool, str]:
+                return True, ""
+
+            def assign(self, pid: int) -> tuple[bool, int]:
+                return True, 0
+
+            def close(self) -> None:
+                pass
+
+        manager, logs = self._manager([rule(app="a.exe", mem_mb=100)])
+        self.assertTrue(manager.adaptive)
+        pid = os.getpid()
+        state = _State(gid=1, name="a.exe", root_pid=pid, targets=[pid],
+                       rule=manager.rules[0], mem_bytes=100 * 1048576,
+                       ws_limited={pid}, ws_quota_mb=100)
+        manager._states[1] = state
+        with mock.patch("chanshiguan.resources.JobControl", _FakeJob), \
+             mock.patch("chanshiguan.resources.set_working_set_hard_max", return_value=(True, 0)), \
+             mock.patch("chanshiguan.resources.clear_working_set_limit") as clear:
+            manager._pressure = False
+            manager._evaluate(state)
+            self.assertTrue(state.relaxed)
+            self.assertIsNone(state.job)
+            self.assertEqual(state.ws_quota_mb, 0)
+            self.assertIn("resource_relax", logs)
+
+            manager._pressure = True
+            manager._evaluate(state)
+            self.assertFalse(state.relaxed)
+            self.assertIn(pid, state.ws_limited)
+            self.assertIsNotNone(state.job)
+            self.assertIn("resource_tighten", logs)
+        self.assertTrue(clear.called)
         """改规则后原地重施：旧 Job 关闭、新上限生效、不重建进程组。"""
         from types import SimpleNamespace
         from unittest import mock

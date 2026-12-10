@@ -2743,6 +2743,9 @@ class Dashboard:
             ("要求管理员权限", "是" if self.cfg.require_admin else "否"),
             ("资源管控", ("开启" if self.cfg.resource_control_enabled else "关闭")
              + f"，采样 {self.cfg.resource_sample_seconds:g} 秒，规则 {len(self.cfg.resource_rules)} 条"),
+            ("内存自适应", ("开" if getattr(self.cfg, "memory_adaptive", True) else "关")
+             + f"（≥{self.cfg.memory_pressure_enter_percent:g}% 收紧，"
+             f"≤{self.cfg.memory_pressure_exit_percent:g}% 放开）"),
             ("日志保留", f"{self.cfg.log_retention_days} 天"),
             ("全局排除", "、".join(self.cfg.global_exclusions) or "无"),
         ]
@@ -2809,6 +2812,9 @@ class Dashboard:
             value=str(getattr(self.cfg, "memory_autotrim_minutes", 0) or 0)
         )
         self.maxlog_var = tk.StringVar(value=str(self.cfg.max_log_mb))
+        self.adaptive_var = tk.BooleanVar(
+            value=bool(getattr(self.cfg, "memory_adaptive", True))
+        )
         settings = tk.Frame(self.config_inner, bg=CARD2)
         settings.pack(fill="x", pady=(8, 4), ipady=8)
         self._field(
@@ -2831,7 +2837,30 @@ class Dashboard:
         )
         row = tk.Frame(settings, bg=CARD2)
         row.pack(fill="x", padx=14, pady=(8, 2))
-        self._button(row, "保存设置", self._apply_settings, accent=True).pack(side="left")
+        tk.Checkbutton(
+            row,
+            text="内存充裕时自动放开内存上限（紧张时再收紧）",
+            variable=self.adaptive_var,
+            bg=CARD2,
+            fg=TEXT,
+            selectcolor=CARD,
+            activebackground=CARD2,
+            activeforeground=TEXT,
+            font=font(9),
+            bd=0,
+            highlightthickness=0,
+            anchor="w",
+        ).pack(fill="x", pady=(0, 6))
+        tk.Label(
+            row,
+            text=f"判定线：整机占用 ≥{self.cfg.memory_pressure_enter_percent:g}% 收紧，"
+                 f"≤{self.cfg.memory_pressure_exit_percent:g}% 放开；进入紧张时自动腾一次内存",
+            bg=CARD2,
+            fg=MUTED,
+            font=font(9),
+            anchor="w",
+        ).pack(fill="x")
+        self._button(row, "保存设置", self._apply_settings, accent=True).pack(side="left", pady=(8, 0))
         self._hint(
             f"当前日志库 {self._log_size_text()}，保留 {self.cfg.log_retention_days} 天；"
             "清理与压缩在启动时及每满 200 条写入后自动执行。"
@@ -3068,6 +3097,7 @@ class Dashboard:
         fresh.idle_trim_seconds = trim
         fresh.memory_autotrim_minutes = autotrim
         fresh.max_log_mb = maxlog
+        fresh.memory_adaptive = bool(self.adaptive_var.get())
         fresh.service_companion_mode = self.service_mode_var.get() or "off"
         fresh.service_bind_window_seconds = float(window)
         try:

@@ -361,6 +361,14 @@ class Config:
     resource_gpu_sample_seconds: float = 10.0
     # 连接数采样周期（秒）：每进程一次约 6 毫秒，只在配有 net 规则时才跑
     resource_net_sample_seconds: float = 30.0
+    # 内存自适应：整机内存充裕时自动放开内存上限，紧张时再收紧（CPU 上限不受影响）
+    memory_adaptive: bool = True
+    # 紧张/宽松判定线（整机已用百分比）；进入紧张按 enter，回到 exit 以下才放开
+    memory_pressure_enter_percent: float = 85.0
+    memory_pressure_exit_percent: float = 75.0
+    # 进入紧张时自动腾一次内存（回收后台工作集 + 清待机缓存）
+    memory_auto_free: bool = True
+    memory_auto_free_interval_seconds: int = 300
     resource_rules: list[ResourceRule] = field(default_factory=list)
     # --- 展示 ---
     show_console_log: bool = True
@@ -433,6 +441,20 @@ class Config:
         )
         self.resource_net_sample_seconds = _clamp_float(
             self.resource_net_sample_seconds, 5.0, 600.0, 30.0
+        )
+        self.memory_pressure_enter_percent = _clamp_float(
+            self.memory_pressure_enter_percent, 1.0, 100.0, 85.0
+        )
+        self.memory_pressure_exit_percent = _clamp_float(
+            self.memory_pressure_exit_percent, 1.0, 100.0, 75.0
+        )
+        # 回差至少留 3 个百分点，否则在临界点会来回抖，上限一分钟收放好几次
+        if self.memory_pressure_exit_percent > self.memory_pressure_enter_percent - 3.0:
+            self.memory_pressure_exit_percent = max(
+                1.0, self.memory_pressure_enter_percent - 3.0
+            )
+        self.memory_auto_free_interval_seconds = int(
+            max(60, min(3600, int(self.memory_auto_free_interval_seconds or 300)))
         )
         for rule in self.resource_rules:
             _normalize_resource_rule(rule)
