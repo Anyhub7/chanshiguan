@@ -954,7 +954,7 @@ class ResourceManager:
         if policy.needs_gpu(rule):
             self._gpu_wanted = True
             self.gpu.ensure_started()
-        if self.adaptive and not self._pressure and rule.mem_mb:
+        if self.adaptive and not self._pressure and rule.mem_mb and getattr(rule, "relax_ok", True):
             # 建组时整机就宽松：直接从"已放开内存"起步，不用先压一下再撤
             state.relaxed = True
             self._apply_limits(state, with_memory=False)
@@ -1304,7 +1304,7 @@ class ResourceManager:
             return
         cpu_rate, mem_full = policy.limits(rule)
         state.cpu_rate, state.mem_bytes = cpu_rate, mem_full
-        if mem_full and self.adaptive:
+        if mem_full and self.adaptive and getattr(rule, "relax_ok", True):
             # 内存充裕时只挂 CPU 限；紧张时才把内存上限也挂上
             with_memory = self._pressure
             state.relaxed = not with_memory
@@ -1633,7 +1633,7 @@ class ResourceManager:
         rule = state.rule
         if rule is None:
             return
-        if rule.mem_mb and self.adaptive:
+        if rule.mem_mb and self.adaptive and getattr(rule, "relax_ok", True):
             if self._pressure and state.relaxed:
                 self._tighten(state)
                 self._log(

@@ -359,6 +359,41 @@ class ManagerTests(unittest.TestCase):
             self.assertIsNotNone(state.job)
             self.assertIn("resource_tighten", logs)
         self.assertTrue(clear.called)
+
+    def test_rule_can_opt_out_of_relaxing(self):
+        """规则关掉「可放开」后，内存充裕也保持压住。"""
+        from unittest import mock
+        from chanshiguan.resources import _State
+
+        class _FakeJob:
+            def __init__(self) -> None:
+                self.closed = False
+                self.limits = (0, 0)
+
+            def apply(self, cpu_rate, mem_total_bytes):
+                self.limits = (cpu_rate, mem_total_bytes)
+                return True, ""
+
+            def assign(self, pid):
+                return True, 0
+
+            def close(self):
+                self.closed = True
+
+        manager, logs = self._manager([rule(app="b.exe", mem_mb=100, relax_ok=False)])
+        pid = os.getpid()
+        state = _State(gid=1, name="b.exe", root_pid=pid, targets=[pid],
+                       rule=manager.rules[0], mem_bytes=100 * 1048576)
+        manager._states[1] = state
+        with mock.patch("chanshiguan.resources.JobControl", _FakeJob), \
+             mock.patch("chanshiguan.resources.set_working_set_hard_max", return_value=(True, 0)), \
+             mock.patch("chanshiguan.resources.clear_working_set_limit"):
+            manager._pressure = False
+            manager._evaluate(state)
+            self.assertFalse(state.relaxed)
+            self.assertGreater(state.ws_quota_mb, 0)
+            self.assertIn(pid, state.ws_limited)
+        self.assertNotIn("resource_relax", logs)
         """改规则后原地重施：旧 Job 关闭、新上限生效、不重建进程组。"""
         from types import SimpleNamespace
         from unittest import mock

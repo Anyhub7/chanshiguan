@@ -107,6 +107,8 @@ def describe(rule: ResourceRule | None) -> str:
         parts.append(f"CPU≤{cpu:g}%")
     if rule.mem_mb:
         parts.append(f"整组内存≤{clamp_mem_mb(rule.mem_mb)}MB")
+        if not getattr(rule, "relax_ok", True):
+            parts.append("始终压住")
     if rule.background:
         parts.append("后台优先")
     if rule.gpu_warn_percent:

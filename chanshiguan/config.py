@@ -254,6 +254,8 @@ class ResourceRule:
     cpu_percent: float = 0.0
     # 整组提交内存上限（MB），0 表示不限
     mem_mb: int = 0
+    # 内存充裕时是否允许放开这条内存上限（紧张时自动恢复）。False＝始终压住
+    relax_ok: bool = True
     # EcoQoS + BELOW_NORMAL：降低 CPU/磁盘/GPU 调度权重，不冻结、不卡界面
     background: bool = True
     gpu_warn_percent: float = 0.0
@@ -281,6 +283,7 @@ class ResourceRule:
             path=str(data.get("path") or ""),
             cpu_percent=_num("cpu_percent", float, 0.0),
             mem_mb=_num("mem_mb", int, 0),
+            relax_ok=bool(data.get("relax_ok", True)),
             background=bool(data.get("background", True)),
             gpu_warn_percent=_num("gpu_warn_percent", float, 0.0),
             net_warn_conns=_num("net_warn_conns", int, 0),
