@@ -2508,11 +2508,16 @@ class Dashboard:
             return
         try:
             cpu = float(self.res_cpu_var.get().strip() or "0")
-            mem = int(float(self.res_mem_var.get().strip() or "0"))
+            mem_raw = float(self.res_mem_var.get().strip() or "0")
+            mem = int(mem_raw)
             gpu = float(self.res_gpu_var.get().strip() or "0")
             net = int(float(self.res_net_var.get().strip() or "0"))
         except ValueError:
             self._res_error("CPU/GPU 填数字（百分比），内存/连接数填整数")
+            return
+        if mem_raw > 0 and mem_raw < 1:
+            # 0.1MB 被 int() 截成 0 后规则等于没设，必须当场拦住
+            self._res_error("内存上限最小 1MB，小于 1 会被当成不限")
             return
         if cpu < 0 or cpu > 100 or gpu < 0 or gpu > 100 or mem < 0 or net < 0:
             self._res_error("上限要落在合理范围：CPU/GPU 0–100，内存与连接数不小于 0")
