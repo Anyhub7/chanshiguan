@@ -407,6 +407,42 @@ class ManagerTests(unittest.TestCase):
             self.assertGreater(state.ws_quota_mb, 0)
             self.assertIn(pid, state.ws_limited)
         self.assertNotIn("resource_relax", logs)
+
+    def test_pressure_exits_when_absolute_memory_is_plentiful(self) -> None:
+        """80% 占用但还剩 6GB：应判宽松，不能卡在 85→75 的回差里一直压着。"""
+        from types import SimpleNamespace
+        from unittest import mock
+
+        manager, logs = self._manager([rule(app="a.exe", mem_mb=100)])
+        manager.adaptive = True
+        manager._pressure = True
+        vm = SimpleNamespace(
+            percent=80.0,
+            total=32 * 1024 * 1024 * 1024,
+            available=6 * 1024 * 1024 * 1024,
+        )
+        with mock.patch("chanshiguan.resources.psutil.virtual_memory", return_value=vm):
+            manager._update_pressure(time.time())
+        self.assertFalse(manager._pressure)
+        self.assertIn("memory_state", logs)
+
+        # 占用 88% 时仍应进紧张，哪怕可用量看着不少
+        manager._pressure = False
+        vm2 = SimpleNamespace(
+            percent=88.0,
+            total=32 * 1024 * 1024 * 1024,
+            available=4 * 1024 * 1024 * 1024,
+        )
+        with mock.patch("chanshiguan.resources.psutil.virtual_memory", return_value=vm2):
+            manager._update_pressure(time.time())
+        self.assertTrue(manager._pressure)
+
+    def test_working_set_flags_are_not_swapped(self) -> None:
+        """ENABLE=0x4、DISABLE=0x8；写反了限额就从未生效。"""
+        from chanshiguan import resources
+
+        self.assertEqual(resources.QUOTA_LIMITS_HARDWS_MAX_ENABLE, 0x4)
+        self.assertEqual(resources.QUOTA_LIMITS_HARDWS_MAX_DISABLE, 0x8)
         """改规则后原地重施：旧 Job 关闭、新上限生效、不重建进程组。"""
         from types import SimpleNamespace
         from unittest import mock

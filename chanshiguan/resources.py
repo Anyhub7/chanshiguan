@@ -156,6 +156,13 @@ if _kernel32 is not None:  # pragma: no cover - 原型声明，避免 HANDLE 被
         ctypes.c_size_t,
         wintypes.DWORD,
     ]
+    _kernel32.GetProcessWorkingSetSizeEx.restype = wintypes.BOOL
+    _kernel32.GetProcessWorkingSetSizeEx.argtypes = [
+        wintypes.HANDLE,
+        ctypes.POINTER(ctypes.c_size_t),
+        ctypes.POINTER(ctypes.c_size_t),
+        ctypes.POINTER(wintypes.DWORD),
+    ]
     _kernel32.SetProcessInformation.restype = wintypes.BOOL
     _kernel32.SetProcessInformation.argtypes = [
         wintypes.HANDLE,
@@ -181,7 +188,10 @@ if _kernel32 is not None:  # pragma: no cover - 原型声明，避免 HANDLE 被
 
 PROCESS_QUERY_LIMITED = 0x1000
 #: 进程级工作集配额：超过上限由系统强制换出（SetProcessWorkingSetSizeEx 的 flags）
-QUOTA_LIMITS_HARDWS_MAX_ENABLE = 0x00000008
+#: 进程级工作集配额。注意这两个值很容易记反：ENABLE=0x4，DISABLE=0x8。
+#: 之前写成 MAX_ENABLE=0x8，实际是"允许超过上限"，配额从未真正生效。
+QUOTA_LIMITS_HARDWS_MAX_ENABLE = 0x00000004
+QUOTA_LIMITS_HARDWS_MAX_DISABLE = 0x00000008
 
 _PID_RE = re.compile(r"pid_(\d+)_")
 
@@ -285,7 +295,11 @@ def set_working_set_hard_max(pid: int, mb: int) -> tuple[bool, int]:
         return (False, _last_error())
     try:
         cap = max(1, int(mb)) * 1024 * 1024
-        floor = max(8 * 1024 * 1024, cap // 4)
+        # 最小值必须严格小于最大值，否则内核直接返回 INVALID_PARAMETER。
+        # 原来的 8MB 下限在 1MB 上限时是 8MB > 1MB，等于白设。
+        floor = max(64 * 1024, cap // 4)
+        if floor >= cap:
+            floor = max(64 * 1024, cap // 2)
         ok = bool(_kernel32.SetProcessWorkingSetSizeEx(handle, floor, cap, QUOTA_LIMITS_HARDWS_MAX_ENABLE))
         return (ok, 0 if ok else _last_error())
     except Exception:  # pragma: no cover
@@ -295,14 +309,32 @@ def set_working_set_hard_max(pid: int, mb: int) -> tuple[bool, int]:
 
 
 def clear_working_set_limit(pid: int) -> None:
-    """解除工作集上限（进程退出前/撤限时用），失败忽略。"""
+    """解除工作集上限（进程退出前/撤限时用），失败忽略。
+
+    注意：不能传 (0, 0, 0)。工作集尺寸必须是有效值，传 0 会被内核以
+    ERROR_INVALID_PARAMETER 拒掉，配额其实还钉着——表现就是"内存宽裕了
+    但仍被压着，只能重启进程才好"。正确做法是把 MAX 配额显式 DISABLE。
+    """
     if _kernel32 is None:
         return
-    handle = _kernel32.OpenProcess(PROCESS_SET_QUOTA, False, int(pid))
+    handle = _kernel32.OpenProcess(PROCESS_SET_QUOTA | PROCESS_QUERY_LIMITED, False, int(pid))
     if not handle:
         return
     try:
-        _kernel32.SetProcessWorkingSetSizeEx(handle, 0, 0, 0)
+        # 尺寸参数不能是 0（内核会拒），先取当前值，再把 MAX 配额显式关掉。
+        # 只改 flags 不动尺寸，min/max 保持合法，配额才会真正撤下来。
+        minimum = ctypes.c_size_t()
+        maximum = ctypes.c_size_t()
+        flags = wintypes.DWORD()
+        if _kernel32.GetProcessWorkingSetSizeEx(
+            handle, ctypes.byref(minimum), ctypes.byref(maximum), ctypes.byref(flags)
+        ):
+            _kernel32.SetProcessWorkingSetSizeEx(
+                handle,
+                minimum.value,
+                maximum.value,
+                QUOTA_LIMITS_HARDWS_MAX_DISABLE,
+            )
     except Exception:  # pragma: no cover
         pass
     finally:
@@ -1575,15 +1607,24 @@ class ResourceManager:
         if not self.adaptive:
             return
         try:
-            percent = float(psutil.virtual_memory().percent)
+            vm = psutil.virtual_memory()
+            percent = float(vm.percent)
+            available_mb = float(vm.available) / 1048576.0
+            total_mb = float(vm.total) / 1048576.0
         except Exception:  # pragma: no cover - 读数失败时维持现状
             return
         enter = float(getattr(self.cfg, "memory_pressure_enter_percent", 85.0))
         leave = float(getattr(self.cfg, "memory_pressure_exit_percent", 75.0))
+        # 只看百分比会卡死在"85% 进、75% 才出"的回差里：32G 机器停在 80%
+        # 明明还剩 6G，却一直算紧张，进程上限永远不放。补一条绝对可用量出口。
+        exit_available = max(
+            float(getattr(self.cfg, "memory_pressure_exit_available_mb", 2048) or 2048),
+            total_mb * 0.15,
+        )
         before = self._pressure
         if percent >= enter:
             self._pressure = True
-        elif percent <= leave:
+        elif percent <= leave or available_mb >= exit_available:
             self._pressure = False
         if self._pressure != before:
             self._pressure_at = now
@@ -1591,7 +1632,7 @@ class ResourceManager:
                 "memory_state",
                 result="tight" if self._pressure else "relaxed",
                 detail=(
-                    f"整机内存占用 {percent:.0f}%，"
+                    f"整机内存占用 {percent:.0f}%，可用 {available_mb / 1024:.1f}GB，"
                     + ("进入紧张，恢复内存上限" if self._pressure else "回到宽松，放开内存上限")
                 ),
             )

@@ -383,6 +383,9 @@ class Dashboard:
         )
         self.status_pill.pack(side="left", padx=(0, 10))
 
+        self.header_reclaim_btn = self._button(right, "腾内存", self._reclaim_memory, accent=True)
+        self.header_reclaim_btn.pack(side="left", padx=(0, 8))
+
         self.pause_btn = self._button(right, "暂停", self.toggle_pause)
         self.pause_btn.pack(side="left", padx=(0, 8))
         self._button(right, "收进托盘", self.hide_to_tray).pack(side="left")
@@ -1902,9 +1905,13 @@ class Dashboard:
         if getattr(self, "_reclaiming", False):
             return
         self._reclaiming = True
-        self.res_memory_btn.configure(text="腾内存中…", state="disabled")
-        if hasattr(self, "dash_reclaim_btn"):
-            self.dash_reclaim_btn.configure(text="腾内存中…", state="disabled")
+        for btn in (self.res_memory_btn, getattr(self, "dash_reclaim_btn", None),
+                    getattr(self, "header_reclaim_btn", None)):
+            if btn is not None:
+                try:
+                    btn.configure(text="腾内存中…", state="disabled")
+                except Exception:
+                    pass
         self._res_error("")
 
         def work() -> None:
@@ -1925,11 +1932,16 @@ class Dashboard:
 
     def _reclaim_done(self, stats: dict, error: str) -> None:
         self._reclaiming = False
-        self.res_memory_btn.configure(text="腾内存", state="normal")
-        if hasattr(self, "dash_reclaim_btn"):
-            self.dash_reclaim_btn.configure(text="腾内存", state="normal")
+        for btn in (self.res_memory_btn, getattr(self, "dash_reclaim_btn", None),
+                    getattr(self, "header_reclaim_btn", None)):
+            if btn is not None:
+                try:
+                    btn.configure(text="腾内存", state="normal")
+                except Exception:
+                    pass
         if error or not stats:
             self._res_error(f"腾内存失败：{error or '没有返回结果'}")
+            self._hint(f"腾内存失败：{error or '没有返回结果'}")
             return
         from . import memory as memory_tools
 
@@ -1937,6 +1949,9 @@ class Dashboard:
         self._reclaimed_mb = float(getattr(self, "_reclaimed_mb", 0.0)) + float(stats.get("gain_mb") or 0.0)
         self._append_log(message, "good" if stats.get("gain_mb") else "muted")
         self._res_error("")
+        # 顶部按钮在任何页都能点，结果必须给一个全页可见的回执（状态栏），
+        # 不能只写资源页里的标签，否则在别的页点完像没反应。
+        self._hint(message)
         try:
             self.res_state_label.configure(
                 text=message, fg=ACCENT if stats.get("gain_mb") else MUTED
