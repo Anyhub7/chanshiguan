@@ -21,6 +21,19 @@ def rule(**kwargs) -> ResourceRule:
 
 
 class RuleMatchTests(unittest.TestCase):
+    def test_specific_path_rule_wins_over_loose_same_app(self) -> None:
+        """同名两条规则时，钉了路径的那条优先——否则"不允许放开"的规则会被旧规则压住。"""
+        loose = rule(app="OfficeClickToRun.exe", mem_mb=1, relax_ok=True)
+        pinned = rule(app="OfficeClickToRun.exe", mem_mb=1, relax_ok=False,
+                      path=r"C:\Program Files\Common Files\microsoft shared\ClickToRun")
+        exe = r"C:\Program Files\Common Files\microsoft shared\ClickToRun\OfficeClickToRun.exe"
+        self.assertIs(policy.match_rule([loose, pinned], "OfficeClickToRun.exe", exe), pinned)
+
+    def test_loose_rule_still_matches_outside_path(self) -> None:
+        loose = rule(app="updater.exe", mem_mb=1)
+        pinned = rule(app="updater.exe", mem_mb=1, path=r"C:\A")
+        self.assertIs(policy.match_rule([loose, pinned], "updater.exe", r"C:\B\updater.exe"), loose)
+
     def test_exact_name(self) -> None:
         rules = [rule(app="hexin.exe", cpu_percent=5)]
         self.assertIs(policy.match_rule(rules, "hexin.exe"), rules[0])

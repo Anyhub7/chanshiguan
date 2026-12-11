@@ -80,6 +80,8 @@ def match_rule(
     name = (name or "").strip().lower()
     exe = (exe or "").strip().lower()
     base = os.path.basename(exe) if exe else ""
+    best: ResourceRule | None = None
+    best_len = -1
     for rule in rules:
         if not rule.enabled or not rule.app:
             continue
@@ -91,10 +93,18 @@ def match_rule(
                 break
         if not hit:
             continue
-        if rule.path and not _path_anchored(rule.path, exe):
-            continue
-        return rule
-    return None
+        if rule.path:
+            if not _path_anchored(rule.path, exe):
+                continue
+            anchor_len = len(rule.path.strip())
+        else:
+            anchor_len = 0
+        # 同名多条规则时，钉了路径且更具体的那条优先；泛规则只在没有定锚命中时兜底。
+        # 否则后保存的"只限这个目录、不允许放开"会被老的无路径规则一直压着，看起来没生效。
+        if anchor_len > best_len:
+            best = rule
+            best_len = anchor_len
+    return best
 
 
 def describe(rule: ResourceRule | None) -> str:

@@ -2608,6 +2608,16 @@ class Dashboard:
         ):
             # 同名不同路径是两条独立规则（两个不同目录的 updater.exe），不能互相覆盖
             index = next((i for i, r in enumerate(fresh.resource_rules) if _same_app_path(r)), -1)
+            if index < 0 and path:
+                # 老的"同名不限路径"规则直接升级成钉住这个目录，不另外堆一条重复规则
+                index = next(
+                    (
+                        i
+                        for i, r in enumerate(fresh.resource_rules)
+                        if r.app == app and not str(r.path or "").strip()
+                    ),
+                    -1,
+                )
         if 0 <= index < len(fresh.resource_rules):
             old = fresh.resource_rules[index]
             rule.rule_id = old.rule_id or self._new_rule_id()
