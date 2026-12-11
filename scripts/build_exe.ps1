@@ -66,6 +66,13 @@ foreach ($name in @("_avif.cp312-win_amd64.pyd", "_webp.cp312-win_amd64.pyd",
     if (Test-Path $file) { Remove-Item $file -Force }
 }
 
+# 3b. Tcl/Tk 的演示、本地化消息、时区库运行期用不到，删掉省 1MB 多
+foreach ($rel in @("_tcl_data\demos", "_tk_data\demos", "_tcl_data\msgs",
+                  "_tk_data\msgs", "_tcl_data\tzdata")) {
+    $dir = Join-Path $root ("dist\铲屎官\_internal\" + $rel)
+    if (Test-Path $dir) { Remove-Item $dir -Recurse -Force }
+}
+
 $exe = Join-Path $root "dist\铲屎官\铲屎官.exe"
 if (-not (Test-Path $exe)) {
     Write-Error "未生成 exe：$exe"

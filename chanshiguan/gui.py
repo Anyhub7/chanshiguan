@@ -1486,7 +1486,7 @@ class Dashboard:
             font=font(9),
         )
         search.pack(side="left", ipady=4, padx=(6, 10))
-        self.res_filter_var.trace_add("write", lambda *_a: self._refresh_resource_page())
+        self.res_filter_var.trace_add("write", lambda *_a: self._schedule_res_refresh())
         self.res_only_controlled = tk.BooleanVar(value=False)
         tk.Checkbutton(
             toolbar,
@@ -2000,7 +2000,17 @@ class Dashboard:
             if probe is None:
                 probe = tkfont.Font(family=FAMILY, size=size)
                 cache[key] = probe
-            return probe.measure(text)
+            measure_cache = getattr(self, "_px_cache", None)
+            if measure_cache is None:
+                measure_cache = self._px_cache = {}
+            mkey = (size, text)
+            hit = measure_cache.get(mkey)
+            if hit is None:
+                hit = probe.measure(text)
+                if len(measure_cache) > 4000:
+                    measure_cache.clear()
+                measure_cache[mkey] = hit
+            return hit
         except Exception:
             return sum(int(size * (1.28 if ord(ch) > 0x2E80 else 0.64)) for ch in text)
 
@@ -2109,6 +2119,16 @@ class Dashboard:
             return
         if all(0 <= v <= 100 for v in (values[0], values[1])) and values[2] >= 0 and mem_raw >= 0:
             self._res_error("")
+
+    def _schedule_res_refresh(self, delay: int = 250) -> None:
+        """输入搜索词时延后合并刷新：每敲一个字就全量扫进程会让输入框发飘。"""
+        job = self._after_ids.pop("res_filter", None)
+        if job is not None:
+            try:
+                self.root.after_cancel(job)
+            except Exception:
+                pass
+        self._after_ids["res_filter"] = self.root.after(delay, self._refresh_resource_page)
 
     def _refresh_resource_page(self) -> None:
         if not hasattr(self, "res_tree"):
@@ -3410,15 +3430,28 @@ class Dashboard:
         if self._quitting:
             return
         # 收在托盘时窗口不可见，界面刷新没有意义，跳过以免白耗 CPU 与内存
+        # 只刷当前可见的那一页：以前一秒内把三页（含隐藏页的表格/画布）全重建，
+        # 行数一多就肉眼可见地卡，切页时还会叠加重绘。
+        interval = 1000
         if self.root.winfo_viewable():
+            started = time.perf_counter()
+            page = getattr(self, "current_page", "")
             self._refresh_groups()
-            self._refresh_resource_page()
-            self._layout_resource_body()
-            self._refresh_dashboard()
+            if page == "resource":
+                self._refresh_resource_page()
+                self._layout_resource_body()
+            elif page == "dash":
+                self._refresh_dashboard()
+            cost = time.perf_counter() - started
+            # 本轮超过 150ms：下一拍放慢，别让刷新排队把界面压死
+            if cost > 0.30:
+                interval = 3000
+            elif cost > 0.15:
+                interval = 2000
         self._maybe_trim()
         self._maybe_reclaim()
         self._drain_reclaim()
-        self._after_ids["tick"] = self.root.after(1000, self._tick)
+        self._after_ids["tick"] = self.root.after(interval, self._tick)
 
     def _drain_reclaim(self) -> None:
         """在主线程收取后台腾内存结果（工作线程不碰任何 Tk 控件）。"""
@@ -3459,6 +3492,15 @@ class Dashboard:
     # ---------------------------------------------------------------- 生命周期
 
     def run(self) -> None:
+        # 界面进程抬到"高于正常"：整机内存吃紧时，避免重绘被大量回收线程/磁盘
+        # 换页拖到几秒才响应（只升一档，不抢前台应用）。
+        try:
+            import ctypes
+
+            kernel32 = ctypes.windll.kernel32
+            kernel32.SetPriorityClass(kernel32.GetCurrentProcess(), 0x00008000)
+        except Exception:
+            pass
         self.root.mainloop()
 
     def quit(self) -> None:
