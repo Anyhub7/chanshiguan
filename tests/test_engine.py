@@ -572,6 +572,55 @@ class EngineScenarioTest(unittest.TestCase):
                 engine.scan_once(now=104.0)
         self.assertEqual(term.call_args.args[0], 2001)
 
+    def test_tonghuashun_helper_root_group_is_absorbed_and_all_cleaned(self):
+        """hxgc.exe 自带窗口先成组时，也要被规则并回主程序并随退出全部收走。
+
+        真实回归：同花顺退出后 hxgc/hxdaemon/hexinhelper/updater 留在后台。
+        原因是 hxgc 没有规则认领，先自成一组，hexinhelper 又被升组，主程序退出
+        时两个组都不归它管。
+        """
+        self.cfg.app_children = [
+            AppChildren(
+                app="hexin.exe",
+                children=["hexinhelper.exe", "hxdaemonprocess.exe", "hxgc.exe", "updater.exe"],
+                dir=r"D:\Program Files\同花顺软件",
+            )
+        ]
+        self.cfg.adopt_existing_on_start = True
+        self.cfg.scope_paths = [r"D:\Program Files"]
+        visible: set[int] = set()
+        engine = Engine(self.cfg, self.store, window_provider=lambda: visible)
+        base = r"D:\Program Files\同花顺软件\同花顺\同花顺"
+        hxgc = make(3001, 999, "hxgc.exe", base + r"\HXGC.EXE", 100.0)
+        visible.add(3001)
+        self.scan_snapshot(engine, [CMD, hxgc], 100.0)
+        self.assertEqual([g["root_pid"] for g in engine.snapshot_state()], [3001])
+
+        hexin = make(3000, 500, "hexin.exe", base + r"\hexin.exe", 100.5)
+        helper = make(3002, 3000, "hexinhelper.exe", base + r"\hexinhelper.exe", 100.6)
+        daemon = make(3003, 3001, "hxdaemonprocess.exe",
+                      base + r"\hxdaemonprocess\hxdaemonprocess.exe", 100.7)
+        updater = make(3004, 3001, "updater.exe",
+                       base + r"\UpdateWorking\updater.exe", 100.8)
+        visible.update({3000, 3002, 3003, 3004})
+        self.scan_snapshot(engine, [CMD, hexin, hxgc, helper, daemon, updater], 101.0)
+
+        state = [g for g in engine.snapshot_state() if g["status"] != "closed"]
+        self.assertEqual([g["root_pid"] for g in state], [3000])
+        members = {m["pid"]: m for m in state[0]["members"]}
+        for pid in (3001, 3002, 3003, 3004):
+            self.assertIn(members[pid]["basis"], ("rule", "tree"))
+
+        self.scan_snapshot(engine, [CMD, hxgc, helper, daemon, updater], 102.0)
+        with mock.patch("chanshiguan.engine.terminate_process", return_value="terminated") as term:
+            self.scan_snapshot(engine, [CMD, hxgc, helper, daemon, updater], 104.0)
+        killed = {call.args[0] for call in term.call_args_list}
+        self.assertEqual(killed, {3001, 3002, 3003, 3004})
+
+    def scan_snapshot(self, engine, procs, now):
+        with mock.patch("chanshiguan.engine.iter_processes", return_value=list(procs)):
+            engine.scan_once(now=now)
+
     def test_tree_member_with_visible_window_is_still_cleaned(self):
         """父子依据的成员是本应用的附属进程，带窗口也要随主进程清理。
 
