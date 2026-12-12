@@ -481,6 +481,7 @@ class ManagerTests(unittest.TestCase):
             first = manager._states[5].job
             self.assertIsNotNone(first)
             fresh = Config.default()
+            fresh.memory_adaptive = False
             fresh.resource_rules = [rule(app="Grp.exe", cpu_percent=40, mem_mb=800, background=False)]
             fresh.normalize()
             manager.refresh_rules(fresh)
@@ -638,14 +639,156 @@ class ManagerTests(unittest.TestCase):
 
     def test_working_set_hard_max_applies_and_clears(self) -> None:
         """设了内存上限，任务管理器那一列（工作集）也得被钉住，撤限要还原。"""
-        if sys.platform != "win32":  # pragma: no cover
+        if sys.platform != "win32":  # pragma: no cover - 仅 Windows 有该 API
             self.skipTest("仅 Windows")
-        from chanshiguan.resources import clear_working_set_limit, set_working_set_hard_max
+        import ctypes
+        from ctypes import wintypes
+
+        from chanshiguan.resources import (
+            QUOTA_LIMITS_HARDWS_MAX_ENABLE,
+            clear_working_set_limit,
+            set_working_set_hard_max,
+        )
+
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32.OpenProcess.restype = wintypes.HANDLE
+        kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+        kernel32.GetProcessWorkingSetSizeEx.argtypes = [
+            wintypes.HANDLE,
+            ctypes.POINTER(ctypes.c_size_t),
+            ctypes.POINTER(ctypes.c_size_t),
+            ctypes.POINTER(wintypes.DWORD),
+        ]
+
+        def flags(pid: int) -> int:
+            handle = kernel32.OpenProcess(0x0400 | 0x1000, False, pid)
+            minimum = ctypes.c_size_t()
+            maximum = ctypes.c_size_t()
+            value = wintypes.DWORD()
+            kernel32.GetProcessWorkingSetSizeEx(
+                handle, ctypes.byref(minimum), ctypes.byref(maximum), ctypes.byref(value)
+            )
+            kernel32.CloseHandle(handle)
+            return int(value.value)
 
         ok, err = set_working_set_hard_max(os.getpid(), 64)
         self.assertTrue(ok, err)
-        clear_working_set_limit(os.getpid())
+        self.assertEqual(flags(os.getpid()) & QUOTA_LIMITS_HARDWS_MAX_ENABLE, 0x4)
+        self.assertTrue(clear_working_set_limit(os.getpid()))
+        # 撤限后 MAX 配额必须是 DISABLE(0x8)，不能还挂着 ENABLE
+        self.assertEqual(flags(os.getpid()) & 0x4, 0)
+        self.assertEqual(flags(os.getpid()) & 0x8, 0x8)
         self.assertTrue(set_working_set_hard_max(999999, 64)[1] != 0)  # 不存在的 PID 必须失败
+
+    def test_delete_rule_clears_ws_and_background(self) -> None:
+        """删规则必须把工作集硬上限和后台降级一起撤销，不能只从界面消失。"""
+        from types import SimpleNamespace
+        from unittest import mock
+
+        from chanshiguan.resources import _State
+
+        manager, _logs = self._manager(
+            [rule(app="Leak.exe", mem_mb=50, background=True)]
+        )
+        pid = 7777
+        state = _State(
+            gid=1, name="Leak.exe", root_pid=pid, targets=[pid],
+            rule=manager.rules[0], ws_limited={pid}, background_pids={pid},
+            ws_quota_mb=50,
+        )
+        manager._states[1] = state
+        fresh = Config.default()
+        fresh.resource_rules = []
+        fresh.normalize()
+        with mock.patch("chanshiguan.resources.clear_working_set_limit", return_value=True) as clear_ws, \
+             mock.patch("chanshiguan.resources.clear_background") as clear_bg:
+            manager.refresh_rules(fresh)
+        self.assertIsNone(state.rule)
+        self.assertEqual(state.ws_limited, set())
+        self.assertEqual(state.background_pids, set())
+        self.assertTrue(clear_ws.called)
+        self.assertTrue(clear_bg.called)
+
+    def test_relax_restores_stale_background_without_tracking(self) -> None:
+        """重启后 background_pids 为空，也要把上一版遗留的降权恢复。
+
+        否则规则明明允许放行，进程还是 BELOW_NORMAL，用户只能杀掉进程重开。
+        """
+        from unittest import mock
+
+        from chanshiguan.resources import _State
+
+        manager, _logs = self._manager(
+            [rule(app="a.exe", mem_mb=100, background=True)]
+        )
+        pid = 9999
+        state = _State(
+            gid=1, name="a.exe", root_pid=pid, targets=[pid],
+            rule=manager.rules[0], mem_bytes=100 * 1048576,
+            relaxed=False, background_pids=set(),
+        )
+        manager._states[1] = state
+        manager._pressure = False
+        with mock.patch("chanshiguan.resources.clear_background") as clear_bg, \
+             mock.patch("chanshiguan.resources.clear_working_set_limit", return_value=True) as clear_ws:
+            manager._apply_limits(state)
+        self.assertTrue(state.relaxed)
+        self.assertTrue(any(call.args[0] == pid for call in clear_bg.call_args_list))
+        self.assertTrue(any(call.args[0] == pid for call in clear_ws.call_args_list))
+
+    def test_relax_self_heals_leaked_working_set_quota(self) -> None:
+        """标记已放开但还有进程被工作集上限钉着时，下一轮必须自愈撤掉。"""
+        from unittest import mock
+
+        from chanshiguan.resources import _State
+
+        manager, _logs = self._manager([rule(app="a.exe", mem_mb=100)])
+        pid = os.getpid()
+        state = _State(
+            gid=1, name="a.exe", root_pid=pid, targets=[pid],
+            rule=manager.rules[0], mem_bytes=100 * 1048576,
+            relaxed=True, ws_limited={pid}, ws_quota_mb=100,
+        )
+        manager._states[1] = state
+        manager._pressure = False
+        with mock.patch("chanshiguan.resources.clear_working_set_limit", return_value=True) as clear:
+            manager._evaluate(state)
+        self.assertTrue(clear.called)
+        self.assertEqual(state.ws_limited, set())
+
+    def test_turning_off_relax_reapplies_memory_limit(self) -> None:
+        """规则从允许放开改成始终压住，旧的 relaxed 标记不能把内存上限吞掉。"""
+        from unittest import mock
+
+        from chanshiguan.resources import _State
+
+        class _FakeJob:
+            def __init__(self):
+                self.limits = (0, 0)
+
+            def apply(self, cpu_rate, mem_total_bytes):
+                self.limits = (cpu_rate, mem_total_bytes)
+                return True, ""
+
+            def assign(self, pid):
+                return True, 0
+
+            def close(self):
+                pass
+
+        manager, _logs = self._manager([rule(app="a.exe", mem_mb=100, relax_ok=False)])
+        pid = os.getpid()
+        state = _State(
+            gid=1, name="a.exe", root_pid=pid, targets=[pid],
+            rule=manager.rules[0], mem_bytes=100 * 1048576, relaxed=True,
+        )
+        manager._states[1] = state
+        with mock.patch("chanshiguan.resources.JobControl", _FakeJob), \
+             mock.patch("chanshiguan.resources.set_working_set_hard_max", return_value=(True, 0)):
+            manager._apply_limits(state)
+        self.assertFalse(state.relaxed)
+        self.assertIsNotNone(state.job)
+        self.assertGreater(state.job.limits[1], 0)
 
     def test_assign_error87_on_dead_pid_is_not_job_conflict(self) -> None:
         """PID 已失效时 OpenProcess 返回 87——不能报成"加入作业失败"，也不能设上限。"""

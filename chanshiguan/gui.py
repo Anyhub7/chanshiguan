@@ -3014,7 +3014,7 @@ class Dashboard:
         row.pack(fill="x", padx=14, pady=(8, 2))
         tk.Checkbutton(
             row,
-            text="内存充裕时自动放开内存上限（紧张时再收紧）",
+            text="内存充裕时自动放开该进程的全部资源上限（紧张时再收紧）",
             variable=self.adaptive_var,
             bg=CARD2,
             fg=TEXT,

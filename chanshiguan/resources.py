@@ -186,12 +186,14 @@ if _kernel32 is not None:  # pragma: no cover - 原型声明，避免 HANDLE 被
     _pdh.PdhCollectQueryData.restype = ctypes.c_uint32
     _pdh.PdhGetFormattedCounterArrayW.restype = ctypes.c_uint32
 
+PROCESS_QUERY_INFORMATION = 0x0400
 PROCESS_QUERY_LIMITED = 0x1000
 #: 进程级工作集配额：超过上限由系统强制换出（SetProcessWorkingSetSizeEx 的 flags）
 #: 进程级工作集配额。注意这两个值很容易记反：ENABLE=0x4，DISABLE=0x8。
 #: 之前写成 MAX_ENABLE=0x8，实际是"允许超过上限"，配额从未真正生效。
 QUOTA_LIMITS_HARDWS_MAX_ENABLE = 0x00000004
 QUOTA_LIMITS_HARDWS_MAX_DISABLE = 0x00000008
+QUOTA_LIMITS_HARDWS_MIN_DISABLE = 0x00000002
 
 _PID_RE = re.compile(r"pid_(\d+)_")
 
@@ -308,18 +310,27 @@ def set_working_set_hard_max(pid: int, mb: int) -> tuple[bool, int]:
         _kernel32.CloseHandle(handle)
 
 
-def clear_working_set_limit(pid: int) -> None:
-    """解除工作集上限（进程退出前/撤限时用），失败忽略。
+def clear_working_set_limit(pid: int) -> bool:
+    """解除工作集上限（进程退出前/撤限时用），返回是否确认撤掉。
 
     注意：不能传 (0, 0, 0)。工作集尺寸必须是有效值，传 0 会被内核以
     ERROR_INVALID_PARAMETER 拒掉，配额其实还钉着——表现就是"内存宽裕了
     但仍被压着，只能重启进程才好"。正确做法是把 MAX 配额显式 DISABLE。
     """
     if _kernel32 is None:
-        return
-    handle = _kernel32.OpenProcess(PROCESS_SET_QUOTA | PROCESS_QUERY_LIMITED, False, int(pid))
+        return False
+    # GetProcessWorkingSetSizeEx 要求 QUERY_INFORMATION；只给 LIMITED 时部分
+    # 进程会读取失败，旧代码随即静默返回，配额就永远撤不掉。
+    handle = _kernel32.OpenProcess(
+        PROCESS_SET_QUOTA | PROCESS_QUERY_INFORMATION, False, int(pid)
+    )
     if not handle:
-        return
+        # 部分受保护/低权限进程只给 LIMITED；GET 可能失败，但兜底的 SET 仍能撤 MAX。
+        handle = _kernel32.OpenProcess(
+            PROCESS_SET_QUOTA | PROCESS_QUERY_LIMITED, False, int(pid)
+        )
+    if not handle:
+        return False
     try:
         # 尺寸参数不能是 0（内核会拒），先取当前值，再把 MAX 配额显式关掉。
         # 只改 flags 不动尺寸，min/max 保持合法，配额才会真正撤下来。
@@ -329,14 +340,30 @@ def clear_working_set_limit(pid: int) -> None:
         if _kernel32.GetProcessWorkingSetSizeEx(
             handle, ctypes.byref(minimum), ctypes.byref(maximum), ctypes.byref(flags)
         ):
+            ok = bool(
+                _kernel32.SetProcessWorkingSetSizeEx(
+                    handle,
+                    minimum.value,
+                    maximum.value,
+                    QUOTA_LIMITS_HARDWS_MIN_DISABLE
+                    | QUOTA_LIMITS_HARDWS_MAX_DISABLE,
+                )
+            )
+            if ok:
+                return True
+        # 兜底：即使旧尺寸读不到，也用合法的最小/最大边界显式关闭 MIN/MAX 配额。
+        low = max(64 * 1024, minimum.value or 0)
+        high = max(low * 4, maximum.value or 0, 256 * 1024 * 1024)
+        return bool(
             _kernel32.SetProcessWorkingSetSizeEx(
                 handle,
-                minimum.value,
-                maximum.value,
-                QUOTA_LIMITS_HARDWS_MAX_DISABLE,
+                low,
+                high,
+                QUOTA_LIMITS_HARDWS_MIN_DISABLE | QUOTA_LIMITS_HARDWS_MAX_DISABLE,
             )
+        )
     except Exception:  # pragma: no cover
-        pass
+        return False
     finally:
         _kernel32.CloseHandle(handle)
 
@@ -989,19 +1016,18 @@ class ResourceManager:
             self._gpu_wanted = True
             self.gpu.ensure_started()
         if self.adaptive and not self._pressure and rule.mem_mb and getattr(rule, "relax_ok", True):
-            # 建组时整机就宽松：直接从"已放开内存"起步，不用先压一下再撤
-            state.relaxed = True
-            self._apply_limits(state, with_memory=False)
+            # 建组时整机就宽松：直接从"已放开"起步，不用先压一下再撤
+            self._apply_limits(state)
             self._log(
                 "resource_relax",
                 gid=state.gid,
                 name=state.name,
                 result="relaxed",
-                detail=f"建组时内存充裕，暂不设 {int(rule.mem_mb)}MB 上限（CPU 限照常）",
+                detail=f"建组时内存充裕，暂不设 {int(rule.mem_mb)}MB 上限，CPU/后台限制也一并放开",
             )
         else:
             self._apply_limits(state)
-        if rule.background:
+        if rule.background and not state.relaxed:
             for pid in state.targets:
                 self._soft(state, pid)
 
@@ -1015,7 +1041,7 @@ class ResourceManager:
             return
         if len(state.assigned) < self.MAX_MEMBERS:
             self._assign(state, pid)
-        if state.rule.background:
+        if state.rule.background and not state.relaxed:
             self._soft(state, pid)
         if state.mem_bytes and not state.relaxed:
             # 成员变了，整组预算要在所有成员之间重新分配
@@ -1030,7 +1056,12 @@ class ResourceManager:
         if state is None:
             return
         state.assigned.discard(pid)
-        state.background_pids.discard(pid)
+        if pid in state.background_pids:
+            # 进程换组时先立即恢复优先级；只从集合里删掉而不撤销，会把
+            # BELOW_NORMAL/EcoQoS 永久留在进程上，后面新组即使不启用后台优先
+            # 也还是慢。新组若仍需后台优先，on_member 会重新施加。
+            clear_background(pid)
+            state.background_pids.discard(pid)
         if pid in state.ws_limited:
             # 进程换了组：不主动撤，旧的硬配额会一直跟着它，新组再设也覆盖不掉
             clear_working_set_limit(pid)
@@ -1042,9 +1073,6 @@ class ResourceManager:
             return
         self._reset_state(state)
         self._apply_limits(state)
-        if state.rule.background:
-            for item in [state.root_pid, *state.targets]:
-                self._soft(state, item)
 
     def on_group_closed(self, gid: int) -> None:
         state = self._states.pop(gid, None)
@@ -1059,11 +1087,10 @@ class ResourceManager:
         if state.job is not None:
             state.job.close()
             state.job = None
-        for pid in list(state.background_pids):
-            clear_background(pid)
-        state.background_pids.clear()
+        self._restore_background(state)
         for pid in list(state.ws_limited):
-            clear_working_set_limit(pid)
+            if not clear_working_set_limit(pid) and psutil.pid_exists(pid):
+                self._deny(state, f"ws-release:{pid}", "工作集上限取消失败（权限不足或进程已退出）")
         state.ws_limited.clear()
         self.metrics.forget(list(state.assigned))
         if state.rule is not None and (state.cpu_rate or state.mem_bytes or state.background):
@@ -1119,13 +1146,20 @@ class ResourceManager:
         先撤掉旧的硬限/后台降级，再按新规则重新匹配并施加，1 个扫描周期内生效。
         """
         self.cfg = cfg
+        old_adaptive = self.adaptive
         self.enabled = bool(cfg.resource_control_enabled)
+        self.adaptive = bool(getattr(cfg, "memory_adaptive", True))
+        adaptive_changed = self.adaptive != old_adaptive
         self.rules = list(cfg.resource_rules)
         self._denied.clear()
         self._warn_at.clear()
         for state in list(self._states.values()):
             if state.protected or state.system:
-                # 系统目录里的进程只列不管：一条通配规则误命中 svchost/lsass 就可能让系统起不来
+                # 系统目录里的进程只列不管：一条通配规则误命中 svchost/lsass 就可能让系统起不来。
+                # 但如果之前因为路径判断变化曾被施过限，换/删规则时必须把残留撤掉。
+                if state.rule is None:
+                    continue
+                self._reset_state(state)
                 state.rule = None
                 continue
             if not self.enabled:
@@ -1133,10 +1167,13 @@ class ResourceManager:
                 state.rule = None
                 continue
             rule = policy.match_rule(self.rules, state.name, state.exe)
-            if rule is state.rule or (
-                rule is not None
-                and state.rule is not None
-                and policy.describe(rule) == policy.describe(state.rule)
+            if not adaptive_changed and (
+                rule is state.rule
+                or (
+                    rule is not None
+                    and state.rule is not None
+                    and policy.describe(rule) == policy.describe(state.rule)
+                )
             ):
                 state.rule = rule
                 continue
@@ -1148,11 +1185,21 @@ class ResourceManager:
                 self._gpu_wanted = True
                 self.gpu.ensure_started()
             self._apply_limits(state)
-            if rule.background:
-                for pid in [state.root_pid, *state.assigned]:
-                    self._soft(state, pid)
         if self._gpu_wanted:
             self.gpu.ensure_started()
+
+    def _restore_background(self, state: _State) -> None:
+        """恢复本组所有成员的普通优先级。
+
+        不能只撤销 ``background_pids``：这个集合只记录“本次运行内降过权”的 PID，
+        重启后为空。上一版留下的 BELOW_NORMAL/EcoQoS 会跟着进程一直跑到退出，
+        用户看到的就是“规则删了/放行了，程序还是卡”。
+        """
+        pids = set(state.targets) | set(state.background_pids) | {state.root_pid}
+        for pid in pids:
+            if pid > 4:
+                clear_background(pid)
+        state.background_pids.clear()
 
     def _reset_state(self, state: _State) -> None:
         """撤销对一个状态施加过的限制（不注销状态本身），用于换规则时重来。"""
@@ -1162,16 +1209,16 @@ class ResourceManager:
         if state.job is not None:
             state.job.close()
             state.job = None
-        for pid in list(state.background_pids):
-            clear_background(pid)
-        state.background_pids.clear()
+        self._restore_background(state)
         # 进程级工作集上限不是 Job，关 Job 不会撤；换规则/解除时必须自己放开
         for pid in list(state.ws_limited):
-            clear_working_set_limit(pid)
+            if not clear_working_set_limit(pid) and psutil.pid_exists(pid):
+                self._deny(state, f"ws-release:{pid}", "工作集上限取消失败（权限不足或进程已退出）")
         state.ws_limited.clear()
         state.assigned.clear()
         state.cpu_rate = state.mem_bytes = 0
         state.ws_quota_mb = 0
+        state.relaxed = False
         self.metrics.forget([state.root_pid])
 
     def release_all(self) -> int:
@@ -1242,8 +1289,6 @@ class ResourceManager:
                 self._gpu_wanted = True
                 self.gpu.ensure_started()
             self._apply_limits(state)
-            if rule.background:
-                self._soft(state, pid)
         for key, state in list(self._states.items()):
             if state.kind == "proc" and state.root_pid not in alive:
                 self._states.pop(key, None)
@@ -1316,7 +1361,7 @@ class ResourceManager:
                     for pid in state.targets:
                         if len(state.assigned) < self.MAX_MEMBERS:
                             self._assign(state, pid)
-                    if state.rule.background:
+                    if state.rule.background and not state.relaxed:
                         for pid in state.targets:
                             self._soft(state, pid)
         for gid, state in list(self._states.items()):
@@ -1376,15 +1421,25 @@ class ResourceManager:
             return
         cpu_rate, mem_full = policy.limits(rule)
         state.cpu_rate, state.mem_bytes = cpu_rate, mem_full
+        # 先清掉上一次的"已放开"状态：如果规则改成了禁止放开/取消内存上限，
+        # 旧标记会让 _evaluate 误以为配额已经撤掉，从而再也不施加内存限制。
+        was_relaxed = state.relaxed
+        state.relaxed = False
         if mem_full and self.adaptive and getattr(rule, "relax_ok", True):
-            # 内存充裕时只挂 CPU 限；紧张时才把内存上限也挂上
+            # 内存充裕时整条规则先放行；紧张时再把 CPU/内存/后台一起收紧。
             with_memory = self._pressure
             state.relaxed = not with_memory
-        mem_bytes = mem_full if with_memory else 0
-        if not with_memory:
-            self._release_ws(state)
-        # 只有内存规则、且当前处于放开状态：撤完配额就结束，不必建空 Job
-        if not (cpu_rate or mem_bytes):
+        mem_bytes = mem_full if with_memory and not state.relaxed else 0
+        job_cpu = 0 if state.relaxed else cpu_rate
+        if state.relaxed:
+            self._release_ws(state, include_targets=not was_relaxed)
+            if not was_relaxed:
+                self._restore_background(state)
+        elif not getattr(rule, "background", False) and not was_relaxed:
+            # 规则不要求后台优先：顺手清掉上一版遗留的降权，避免“规则改了却还慢”。
+            self._restore_background(state)
+        # 放开状态没有可用约束时直接撤掉 Job，避免留下任何 CPU/内存硬限
+        if not (job_cpu or mem_bytes):
             if state.job is not None:
                 state.job.close()
                 state.job = None
@@ -1401,7 +1456,7 @@ class ResourceManager:
         except OSError as exc:
             self._deny(state, "job_create", f"创建 Job 失败：{exc}")
             return
-        ok, err = job.apply(cpu_rate, mem_bytes)
+        ok, err = job.apply(job_cpu, mem_bytes)
         if not ok:
             job.close()
             self._deny(state, "apply", f"设置上限失败（{err}）")
@@ -1411,24 +1466,37 @@ class ResourceManager:
             self._assign(state, pid)
         if mem_bytes:
             self._rebalance_ws(state)
+        if rule.background and not state.relaxed:
+            for pid in (state.targets or [state.root_pid]):
+                self._soft(state, pid)
         self._log(
             "resource_applied",
             gid=state.gid,
             name=state.name,
             result="applied",
-            detail=policy.describe(rule) if with_memory else f"{policy.describe(rule)}（内存上限已放开）",
+            detail=(
+                policy.describe(rule)
+                if not state.relaxed
+                else f"{policy.describe(rule)}（内存充裕，全部资源上限已放开）"
+            ),
         )
 
-    def _release_ws(self, state: _State) -> None:
-        for pid in list(state.ws_limited):
-            clear_working_set_limit(pid)
+    def _release_ws(self, state: _State, include_targets: bool = False) -> None:
+        # 启动/规则切换时也要扫一遍当前全部成员：``ws_limited`` 只记录本进程
+        # 生命周期内钉过配额的 PID，重启后为空；上一版留下的硬配额不会自己消失。
+        tracked = set(state.ws_limited)
+        pids = tracked | (set(state.targets) | {state.root_pid} if include_targets else set())
+        for pid in pids:
+            if pid <= 4:
+                continue
+            if not clear_working_set_limit(pid) and pid in tracked and psutil.pid_exists(pid):
+                self._deny(state, f"ws-release:{pid}", "工作集上限取消失败（权限不足或进程已退出）")
         state.ws_limited.clear()
         state.ws_quota_mb = 0
         state.quota_at = 0.0
 
     def _relax(self, state: _State) -> None:
-        """内存充裕：撤掉内存硬限，只保留 CPU 限。"""
-        state.relaxed = True
+        """内存充裕：撤掉 CPU/内存/后台全部限制，紧张时再恢复。"""
         self._apply_limits(state, with_memory=False)
 
     def _tighten(self, state: _State) -> None:
@@ -1718,7 +1786,23 @@ class ResourceManager:
             self._block(state)
             return
         if rule.mem_mb and self.adaptive and getattr(rule, "relax_ok", True):
-            if self._pressure and state.relaxed:
+            should_relax = not self._pressure
+            if should_relax:
+                if not state.relaxed:
+                    self._relax(state)
+                    if state.gid > 0:
+                        # 同名实例（负 gid 的 cluster/proc）逐个放开，只记一条主线日志
+                        self._log(
+                            "resource_relax",
+                            gid=state.gid,
+                            name=state.name,
+                            result="relaxed",
+                            detail=f"内存充裕，放开 {int(rule.mem_mb)}MB 内存上限，CPU/后台限制一并放开",
+                        )
+                elif state.ws_limited:
+                    # 自愈：标记已放开但还有进程钉着工作集上限（撤限曾失败/进程换过身份）
+                    self._release_ws(state)
+            elif state.relaxed:
                 self._tighten(state)
                 self._log(
                     "resource_tighten",
@@ -1727,17 +1811,6 @@ class ResourceManager:
                     result="tight",
                     detail=f"内存紧张，恢复 {int(rule.mem_mb)}MB 上限",
                 )
-            elif not self._pressure and not state.relaxed:
-                self._relax(state)
-                if state.gid > 0:
-                    # 同名实例（负 gid 的 cluster/proc）逐个放开，只记一条主线日志
-                    self._log(
-                        "resource_relax",
-                        gid=state.gid,
-                        name=state.name,
-                        result="relaxed",
-                        detail=f"内存充裕，放开 {int(rule.mem_mb)}MB 上限（CPU 上限保留）",
-                    )
         self._check(state, "cpu", state.cpu, rule.cpu_percent,
                     f"CPU 用到 {state.cpu:.1f}%，超过 {rule.cpu_percent:g}% 上限")
         if not state.relaxed:
@@ -1893,8 +1966,11 @@ class ResourceManager:
                     "gpu": state.gpu,
                     "conns": state.conns,
                     "members": state.members,
-                    "constraint": policy.describe(rule)
-                    + ("（内存充裕，已放开）" if state.relaxed else ""),
+                    "constraint": (
+                        f"已放开全部限制；紧张时恢复：{policy.describe(rule)}"
+                        if state.relaxed
+                        else policy.describe(rule)
+                    ),
                     "relaxed": state.relaxed,
                     "warn": sorted(state.warn),
                     "throttling": state.throttling,
