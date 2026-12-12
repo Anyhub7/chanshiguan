@@ -132,6 +132,33 @@ def describe(rule: ResourceRule | None) -> str:
     return " · ".join(parts) if parts else "仅监测"
 
 
+def describe_compact(rule: ResourceRule | None) -> str:
+    """列表单元格用的短说明：只保留主限制，完整规则仍在编辑器里。
+
+    与 ``describe`` 分开是为了避免"已放开全部限制；紧张时恢复：…"这类长前缀
+    被列宽裁剪后只剩后半句，造成同一行显示与实际规则不一致。
+    """
+    if rule is None or not rule.enabled:
+        return "仅监测"
+    parts: list[str] = []
+    cpu = clamp_cpu(rule.cpu_percent)
+    if cpu:
+        parts.append(f"CPU≤{cpu:g}%")
+    if rule.mem_mb:
+        parts.append(f"内存≤{clamp_mem_mb(rule.mem_mb)}M")
+    if rule.background:
+        parts.append("后台")
+    if rule.gpu_warn_percent:
+        parts.append(f"GPU>{rule.gpu_warn_percent:g}%")
+    if rule.net_warn_conns:
+        parts.append(f"连接>{rule.net_warn_conns}")
+    if rule.duty_when != "off":
+        parts.append(DUTY_LABELS.get(rule.duty_when, rule.duty_when))
+    if getattr(rule, "block_run", False):
+        parts.append("禁止运行")
+    return "·".join(parts) if parts else "仅监测"
+
+
 def needs_gpu(rule: ResourceRule | None) -> bool:
     if rule is None or not rule.enabled:
         return False

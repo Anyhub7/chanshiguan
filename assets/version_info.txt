@@ -1,8 +1,8 @@
 ﻿# UTF-8
 VSVersionInfo(
   ffi=FixedFileInfo(
-    filevers=(1, 9, 6, 0),
-    prodvers=(1, 9, 6, 0),
+    filevers=(1, 9, 25, 0),
+    prodvers=(1, 9, 25, 0),
     mask=0x3f,
     flags=0x0,
     OS=0x40004,
@@ -16,12 +16,12 @@ VSVersionInfo(
         '080404b0',
         [StringStruct('CompanyName', '铲屎官工作室'),
          StringStruct('FileDescription', '铲屎官 - 进程监护与残留清理工具'),
-         StringStruct('FileVersion', '1.9.24.0'),
+         StringStruct('FileVersion', '1.9.25.0'),
          StringStruct('InternalName', 'chanshiguan'),
          StringStruct('LegalCopyright', 'Copyright (C) 2026 铲屎官工作室'),
          StringStruct('OriginalFilename', '铲屎官.exe'),
          StringStruct('ProductName', '铲屎官'),
-         StringStruct('ProductVersion', '1.9.24.0')])
+         StringStruct('ProductVersion', '1.9.25.0')])
     ]),
     VarFileInfo([VarStruct('Translation', [2052, 1200])])
   ]

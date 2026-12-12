@@ -120,6 +120,12 @@ class UnitTests(unittest.TestCase):
         self.assertIn("整组内存≤800MB", text)
         self.assertIn("后台优先", text)
 
+    def test_describe_compact_is_cell_sized(self) -> None:
+        text = policy.describe_compact(rule(mem_mb=500, background=True))
+        self.assertEqual(text, "内存≤500M·后台")
+        self.assertNotIn("整组", text)
+        self.assertNotIn("已放开全部限制", text)
+
     def test_duty_timing(self) -> None:
         run, period = policy.duty_timing(rule(duty_run_ms=120, duty_period_ms=400))
         self.assertEqual((run, period), (120, 400))
@@ -214,6 +220,44 @@ class ManagerTests(unittest.TestCase):
         self.assertEqual(logs.count("resource_warn"), 1)
         manager._check(state, "cpu", 1.0, 5.0, "超限")
         self.assertNotIn("cpu", state.warn)
+
+    def test_snapshot_relaxed_constraint_is_short_and_truthful(self) -> None:
+        """放行态的快照不能再拿长前缀去喂 26px 表格列。"""
+        from chanshiguan.resources import _State
+
+        manager, _logs = self._manager(
+            [rule(app="a.exe", mem_mb=500, background=True)]
+        )
+        state = _State(
+            gid=1, name="a.exe", root_pid=99999, targets=[99999],
+            rule=manager.rules[0], relaxed=True,
+        )
+        manager._states[1] = state
+        row = manager.snapshot()["rows"][0]
+        self.assertTrue(row["constraint"].startswith("放行中"), row["constraint"])
+        self.assertIn("内存≤500M", row["constraint"])
+        self.assertNotIn("已放开全部限制", row["constraint"])
+
+    def test_unmanaged_group_restores_stale_limits(self) -> None:
+        """无规则组也要撤掉上一版遗留的降权/工作集配额，否则删规则后进程仍发蔫。"""
+        from types import SimpleNamespace
+        from unittest import mock
+
+        manager, logs = self._manager([])
+        group = SimpleNamespace(
+            gid=10,
+            root_name="whatever.exe",
+            root_exe="C:\\x\\whatever.exe",
+            root_pid=4321,
+            members={4321: SimpleNamespace(pid=4321)},
+            status="active",
+        )
+        with mock.patch("chanshiguan.resources.clear_background") as clear_bg, \
+             mock.patch("chanshiguan.resources.clear_working_set_limit", return_value=True) as clear_ws:
+            manager.on_group(group)
+        self.assertTrue(any(call.args[0] == 4321 for call in clear_bg.call_args_list))
+        self.assertTrue(any(call.args[0] == 4321 for call in clear_ws.call_args_list))
+        self.assertEqual(logs, [])
 
     def test_no_rule_zero_action(self) -> None:
         from types import SimpleNamespace

@@ -1011,6 +1011,10 @@ class ResourceManager:
         rule = policy.match_rule(self.rules, group.root_name, group.root_exe)
         state.rule = rule
         if rule is None:
+            # 没有规则也必须做一次“消毒”：上一版/上次运行可能留下 BELOW_NORMAL
+            # 或工作集硬配额，删规则、重启程序后只按 rule 判断就会把这层残留
+            # 永久留在进程上。这里只对当前组的成员执行，代价是建组时一次内核调用。
+            self._restore_unmanaged(state)
             return
         if policy.needs_gpu(rule):
             self._gpu_wanted = True
@@ -1038,6 +1042,9 @@ class ResourceManager:
         if pid not in state.targets:
             state.targets.append(pid)
         if state.rule is None:
+            # 新成员同样可能继承上一轮的降权/工作集配额，无规则时立即恢复
+            clear_background(pid)
+            clear_working_set_limit(pid)
             return
         if len(state.assigned) < self.MAX_MEMBERS:
             self._assign(state, pid)
@@ -1200,6 +1207,16 @@ class ResourceManager:
             if pid > 4:
                 clear_background(pid)
         state.background_pids.clear()
+
+    def _restore_unmanaged(self, state: _State) -> None:
+        """无规则组的消毒：把不属于我们的优先级/工作集配额恢复默认。
+
+        规则删除、软件重启后，``background_pids`` 一定是空的，单靠它判断会漏掉
+        上一版遗留；因此这里对当前组的所有成员做一次显式恢复，宁可多一次系统调用，
+        也不让“已删除规则、进程仍被压着”的假象继续存在。
+        """
+        self._restore_background(state)
+        self._release_ws(state, include_targets=True)
 
     def _reset_state(self, state: _State) -> None:
         """撤销对一个状态施加过的限制（不注销状态本身），用于换规则时重来。"""
@@ -1967,9 +1984,9 @@ class ResourceManager:
                     "conns": state.conns,
                     "members": state.members,
                     "constraint": (
-                        f"已放开全部限制；紧张时恢复：{policy.describe(rule)}"
+                        f"放行中·{policy.describe_compact(rule)}"
                         if state.relaxed
-                        else policy.describe(rule)
+                        else policy.describe_compact(rule)
                     ),
                     "relaxed": state.relaxed,
                     "warn": sorted(state.warn),

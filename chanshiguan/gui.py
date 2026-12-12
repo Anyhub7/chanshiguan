@@ -1120,33 +1120,86 @@ class Dashboard:
             + ("已暂停监护" if paused else "监护中 · 每秒自动刷新"),
         )
 
-    def _refresh_dash_controls(self) -> None:
-        """受控清单：只列真正设了内存上限的行，按"离上限多近"排序。"""
-        rows = [
-            r
-            for r in getattr(self, "_dash_res_rows", self._res_rows)
-            if r.get("rule_app") and not r.get("idle")
-        ]
-        rules = {r.app.lower(): r for r in self.cfg.resource_rules}
-        ranked: list[tuple[float, dict[str, Any]]] = []
+    def _merge_controlled_rows(self, rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        """把同一规则的组/子簇/单进程合并成一条看盘清单。
+
+        快照同时包含 group、cluster、proc 三种行。直接逐行渲染会把同一规则下的
+        msedgewebview2 拆成 3 条，记忆里看起来像“重复”；组行已经覆盖整组时，
+        再把它组内的同名子簇加一遍还会重复计内存。这里以规则 key 归并，并跳过
+        已被组行覆盖的子簇。
+        """
+        groups: dict[tuple[str, str], list[dict[str, Any]]] = {}
+        others: list[dict[str, Any]] = []
         for row in rows:
-            rule = rules.get(str(row.get("app") or "").lower())
+            if not row.get("rule_app") or row.get("idle"):
+                continue
+            key = (str(row.get("rule_app") or "").lower(), self._path_key(row.get("rule_path")))
+            if row.get("kind") == "group":
+                groups.setdefault(key, []).append(row)
+            else:
+                others.append(row)
+        covered: set[str] = set()
+        for bucket in groups.values():
+            for row in bucket:
+                for name in (row.get("app"), row.get("group_name")):
+                    if name:
+                        covered.add(str(name).lower())
+        merged: dict[tuple[str, str], dict[str, Any]] = {}
+        for row in [r for bucket in groups.values() for r in bucket] + others:
+            key = (str(row.get("rule_app") or "").lower(), self._path_key(row.get("rule_path")))
+            if row.get("kind") != "group":
+                owner = str(row.get("group_name") or "").lower()
+                if owner and owner in covered:
+                    continue
+            bucket = merged.get(key)
+            if bucket is None:
+                bucket = dict(row)
+                bucket["count"] = int(row.get("count") or row.get("targets") or row.get("members") or 1)
+                bucket["mem_mb"] = float(row.get("mem_mb") or 0.0)
+                bucket["warn"] = list(row.get("warn") or [])
+                bucket["relaxed"] = bool(row.get("relaxed"))
+                merged[key] = bucket
+                continue
+            bucket["count"] = int(bucket.get("count") or 1) + int(
+                row.get("count") or row.get("targets") or row.get("members") or 1
+            )
+            bucket["mem_mb"] = float(bucket.get("mem_mb") or 0.0) + float(row.get("mem_mb") or 0.0)
+            bucket["relaxed"] = bool(bucket.get("relaxed")) and bool(row.get("relaxed"))
+            for item in row.get("warn") or []:
+                if item not in bucket["warn"]:
+                    bucket["warn"].append(item)
+        return list(merged.values())
+
+    def _refresh_dash_controls(self) -> None:
+        """受控清单：按规则归并，只列真正设了上限的目标，按“离上限多近”排序。"""
+        rows = self._merge_controlled_rows(
+            list(getattr(self, "_dash_res_rows", None) or getattr(self, "_res_rows", []))
+        )
+        rules: dict[tuple[str, str], Any] = {}
+        fallback: dict[str, Any] = {}
+        for rule in self.cfg.resource_rules:
+            key = (rule.app.lower(), self._path_key(rule.path))
+            rules[key] = rule
+            fallback.setdefault(rule.app.lower(), rule)
+        ranked: list[tuple[float, dict[str, Any], Any]] = []
+        for row in rows:
+            key = (str(row.get("rule_app") or "").lower(), self._path_key(row.get("rule_path")))
+            rule = rules.get(key) or fallback.get(str(row.get("rule_app") or "").lower())
             cap = float(getattr(rule, "mem_mb", 0) or 0)
             mem = float(row.get("mem_mb") or 0)
             ratio = (mem / cap) if cap else 0.0
-            ranked.append((ratio, row))
+            ranked.append((ratio, row, rule))
         ranked.sort(key=lambda item: item[0], reverse=True)
         visible = min(len(self.dash_ctrl_rows), getattr(self, "dash_ctrl_visible_rows", 4))
         for idx, slot in enumerate(self.dash_ctrl_rows[:visible]):
             if idx < len(ranked):
-                ratio, row = ranked[idx]
-                rule = rules.get(str(row.get("app") or "").lower())
+                ratio, row, rule = ranked[idx]
                 cap = float(getattr(rule, "mem_mb", 0) or 0)
                 mem = float(row.get("mem_mb") or 0)
                 if not slot["frame"].winfo_manager():
                     slot["frame"].pack(fill="x", padx=14, pady=5)
                 self._ui_set(slot["name"], text=str(row.get("app") or ""))
-                self._ui_set(slot["count"], text=str(row.get("count") or 1))
+                self._ui_set(slot["count"], text=f"×{int(row.get('count') or 1)}")
                 self._ui_set(
                     slot["value"],
                     text=f"{mem:.0f} / {cap:.0f} MB" if cap else describe_rule(rule),
@@ -1154,11 +1207,12 @@ class Dashboard:
                 color = ERROR if ratio >= 0.95 else (WARN if ratio >= 0.8 else ACCENT)
                 self._draw_ratio_bar(slot["bar"], ratio, color)
                 warn = bool(row.get("warn"))
+                relaxed = bool(row.get("relaxed"))
                 self._ui_set(
                     slot["state"],
-                    text="逼近上限" if ratio >= 0.9 else ("有告警" if warn else "已限住"),
-                    bg="#2b1a1a" if ratio >= 0.9 else ACCENT_DIM,
-                    fg=ERROR if ratio >= 0.9 else ACCENT,
+                    text="已放开" if relaxed else ("逼近上限" if ratio >= 0.9 else ("有告警" if warn else "已限住")),
+                    bg=ACCENT_DIM if relaxed or ratio < 0.9 else "#2b1a1a",
+                    fg=ACCENT if relaxed or ratio < 0.9 else ERROR,
                 )
             else:
                 if slot["frame"].winfo_manager():
@@ -1166,8 +1220,8 @@ class Dashboard:
         extra = len(ranked) - visible
         self._ui_set(
             self.dash_ctrl_more,
-            text=(f"其余 {extra} 个受控进程在「进程与资源」里查看" if extra > 0 else
-                  ("全部受控进程都在这里" if ranked else "还没有受控进程：到「进程与资源」给程序设个上限")
+            text=(f"其余 {extra} 项受控目标在「进程与资源」里查看" if extra > 0 else
+                  ("全部受控目标都在这里" if ranked else "还没有受控进程：到「进程与资源」给程序设个上限")
                  ),
         )
 
@@ -2087,6 +2141,10 @@ class Dashboard:
         完整规则在选中该行时由编辑器与详情行给出，列表里只求一眼看懂主限制。
         """
         text = str(text or "仅监测")
+        # 兼容旧快照/旧配置里遗留的长前缀：先归一成短句，避免排序时被当成
+        # 未知条件丢到最后，最后只剩“后台 …”。
+        text = text.replace("已放开全部限制；紧张时恢复：", "放行中·")
+        text = text.replace("后台优先", "后台").replace("MB", "M")
         try:
             width = int(self.res_tree.column("constraint", "width")) - 12
         except Exception:
@@ -2098,7 +2156,7 @@ class Dashboard:
         parts = [p.strip() for p in text.replace("MB", "M").split(" · ") if p.strip()]
         parts = [{"后台优先": "后台"}.get(p, p) for p in parts]
         # 先优先保留硬限（CPU/内存），再补后台与告警
-        order = {"CPU": 0, "内存": 1, "后台": 2, "GPU": 3, "连接": 4}
+        order = {"放行": 0, "CPU": 1, "内存": 2, "后台": 3, "GPU": 4, "连接": 5, "禁止": 6}
         parts.sort(key=lambda p: next((v for k, v in order.items() if p.startswith(k)), 9))
         kept: list[str] = []
         for part in parts:
@@ -2258,6 +2316,25 @@ class Dashboard:
                 pass
         self._after_ids["res_filter"] = self.root.after(delay, self._refresh_resource_page)
 
+    def _filter_resource_rows(
+        self, rows: list[dict[str, Any]], keyword: str, only_controlled: bool
+    ) -> list[dict[str, Any]]:
+        """“只看受控”和搜索框的统一筛选口径。
+
+        受控行由 ``rule_app`` 判定，包括未在运行的规则行；未纳管的系统进程
+        即使名字命中规则也不应混进来。抽成纯函数便于回归筛选逻辑。
+        """
+        keyword = str(keyword or "").strip().lower()
+        shown: list[dict[str, Any]] = []
+        for row in rows:
+            text = f"{row.get('app') or ''} {row.get('pid') or ''}".lower()
+            if keyword and keyword not in text:
+                continue
+            if only_controlled and not (row.get("rule_app") or row.get("idle")):
+                continue
+            shown.append(row)
+        return shown
+
     def _refresh_resource_page(self) -> None:
         if not hasattr(self, "res_tree"):
             return
@@ -2406,14 +2483,7 @@ class Dashboard:
 
         keyword = self.res_filter_var.get().strip().lower() if hasattr(self, "res_filter_var") else ""
         only_controlled = bool(getattr(self, "res_only_controlled", None) and self.res_only_controlled.get())
-        shown: list[dict[str, Any]] = []
-        for row in rows:
-            text = f"{row.get('app') or ''} {row.get('pid') or ''}".lower()
-            if keyword and keyword not in text:
-                continue
-            if only_controlled and not (row.get("rule_app") or row.get("idle")):
-                continue
-            shown.append(row)
+        shown = self._filter_resource_rows(rows, keyword, only_controlled)
 
         selected = getattr(self, "_res_selected_app", "")
         # CPU/磁盘按指数平滑显示，避免每秒上下抖动看不清真实趋势（内存不做平滑，要绝对值）
@@ -2603,6 +2673,27 @@ class Dashboard:
                 mark = " ▼" if reverse else " ▲"
             self.res_tree.heading(key, text=text + mark)
 
+    def _rule_index_for_row(self, row: dict[str, Any]) -> int:
+        """按规则本身归属回填，而不是拿进程 exe 目录硬套规则路径。
+
+        进程组/同名子簇行可能由“无路径通用规则”管理，行上的 ``exe`` 是组根或
+        某个成员的目录；用 exe 目录去匹配空路径规则永远为空，界面就会显示
+        “尚无规则”。行里自带 ``rule_app``/``rule_path``，优先用它们。
+        """
+        rule_app = str(row.get("rule_app") or "")
+        rule_path = str(row.get("rule_path") or "")
+        if not rule_app:
+            return -1
+        key = (rule_app.lower(), self._path_key(rule_path))
+        for index, rule in enumerate(self.cfg.resource_rules):
+            if (rule.app.lower(), self._path_key(rule.path)) == key:
+                return index
+        # 老快照可能没带 rule_path：再按“应用名 + 无路径通用规则”兜底
+        for index, rule in enumerate(self.cfg.resource_rules):
+            if rule.app.lower() == rule_app.lower() and not self._path_key(rule.path):
+                return index
+        return -1
+
     def _on_res_select(self, _event: Any = None) -> None:
         if getattr(self, "_res_syncing", False):
             return
@@ -2616,22 +2707,21 @@ class Dashboard:
             app = str(values[0]).lstrip("· ▣").strip() if values else ""
         if not app:
             return
-        row_path = row.get("rule_path") or (
-            os.path.dirname(str(row.get("exe") or "")) if row.get("exe") else ""
-        )
-        key = (app, self._path_key(row_path))
-        if key == getattr(self, "_res_selected_key", None) and self.res_app_var.get().strip() == app:
+        rule_index = self._rule_index_for_row(row)
+        if rule_index >= 0:
+            rule = self.cfg.resource_rules[rule_index]
+            rule_app = rule.app
+            key = (rule_app, self._path_key(rule.path))
+        else:
+            rule_app = app
+            exe = str(row.get("exe") or "")
+            key = (app, self._path_key(os.path.dirname(exe) if exe else ""))
+        if key == getattr(self, "_res_selected_key", None) and self.res_app_var.get().strip() == rule_app:
             return  # 刷新导致的重选，不覆盖正在编辑的输入
         self._res_selected_key = key
-        self._res_selected_app = app
+        self._res_selected_app = rule_app
         self._res_selected_row = row
-        rule_index = -1
-        for index, rule in enumerate(self.cfg.resource_rules):
-            # 同名不同路径是两条规则，按路径区分才不会串到另一个更新器
-            if rule.app == app and self._path_key(rule.path) == self._path_key(row_path):
-                rule_index = index
-                break
-        self._fill_res_editor(rule_index, app, str(row.get("exe") or ""))
+        self._fill_res_editor(rule_index, rule_app, str(row.get("exe") or ""))
 
     def _fill_res_editor(self, index: int, app: str, exe_path: str = "") -> None:
         self._res_edit_index = index
@@ -2884,14 +2974,22 @@ class Dashboard:
         except Exception as exc:
             self._res_error(f"配置读取失败：{exc}")
             return
-        if not (0 <= index < len(fresh.resource_rules)):
-            index = next(
-                (i for i, r in enumerate(fresh.resource_rules) if r.app == app), -1
-            )
-        if index < 0:
-            self._res_error("这条规则还没保存，无需删除")
+        # 先按选中时的 (应用名, 路径) 精确删除。索引会因刷新/排序变化，
+        # 同名不同路径（各家 updater）时只按索引或只按 app 会删错另一条规则。
+        selected_key = getattr(self, "_res_selected_key", None)
+        match_index = -1
+        if selected_key and selected_key[0]:
+            app_key, path_key = selected_key
+            for i, rule in enumerate(fresh.resource_rules):
+                if rule.app.lower() == str(app_key).lower() and self._path_key(rule.path) == path_key:
+                    match_index = i
+                    break
+        if match_index < 0 and 0 <= index < len(fresh.resource_rules) and fresh.resource_rules[index].app == app:
+            match_index = index
+        if match_index < 0:
+            self._res_error("这条规则还没保存，无需删除" if index < 0 else "选中的规则已被刷新，请重新选择后再删除")
             return
-        removed = fresh.resource_rules.pop(index)
+        removed = fresh.resource_rules.pop(match_index)
         if not self._commit_config(fresh, f"资源规则已删除：{removed.app}", soft=True):
             return
         self._clear_res_editor()
