@@ -2924,6 +2924,7 @@ class Dashboard:
         self.child_app_var = tk.StringVar()
         self.child_names_var = tk.StringVar()
         self.child_dir_var = tk.StringVar()
+        self.child_target_dir_var = tk.StringVar()
         self._field(editor, "应用名", self.child_app_var, "例如 hexin.exe（支持 * 通配）")
         self._field(
             editor, "子进程", self.child_names_var, "多个用逗号分隔，例如 hexinhelper.exe, updater.exe"
@@ -2933,6 +2934,12 @@ class Dashboard:
             "主目录",
             self.child_dir_var,
             "可选，填程序主目录或 exe 路径，其下各级子目录都算；留空自动按同一安装目录判断",
+        )
+        self._field(
+            editor,
+            "子进程目录",
+            self.child_target_dir_var,
+            "可选，子进程装在别的目录时填（如夸克更新器在 AppData\\...Updater）",
         )
         row = tk.Frame(editor, bg=CARD2)
         row.pack(fill="x", padx=14, pady=(8, 2))
@@ -3125,6 +3132,10 @@ class Dashboard:
             tk.Label(
                 row, text="自动按安装目录", bg=CARD, fg=MUTED, font=font(8), anchor="w"
             ).pack(side="left")
+        if getattr(spec, "child_dir", ""):
+            tk.Label(
+                row, text=f"子进程目录 {spec.child_dir}", bg=CARD, fg=MUTED, font=font(8), anchor="w"
+            ).pack(side="left", padx=(8, 0))
         self._button(row, "删除", lambda i=index: self._delete_app_children(i)).pack(
             side="right"
         )
@@ -3180,6 +3191,7 @@ class Dashboard:
         app = self.child_app_var.get().strip()
         raw = self.child_names_var.get().strip()
         directory = self.child_dir_var.get().strip()
+        target_dir = self.child_target_dir_var.get().strip()
         children = [item.strip() for item in raw.replace("，", ",").split(",") if item.strip()]
         if not app or not children:
             messagebox.showwarning(
@@ -3188,7 +3200,13 @@ class Dashboard:
             return
         self._apply_app_children(
             lambda specs: specs.append(
-                AppChildren(app=app, children=children, dir=directory, enabled=True)
+                AppChildren(
+                    app=app,
+                    children=children,
+                    dir=directory,
+                    child_dir=target_dir,
+                    enabled=True,
+                )
             )
         )
 

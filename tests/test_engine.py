@@ -513,6 +513,65 @@ class EngineScenarioTest(unittest.TestCase):
                 engine.scan_once(now=104.0)
         self.assertEqual(term.call_args.args[0], 1001)
 
+    def test_quark_updater_started_first_is_absorbed_then_cleaned(self):
+        """夸克更新器在 AppData、且常比主程序先启动：也要并回主程序组并在退出时收走。"""
+        self.cfg.app_children = [
+            AppChildren(
+                app="quark_cloud_drive.exe",
+                children=["updater.exe"],
+                dir=r"D:\Program Files\QuarkCloudDrive",
+                child_dir=r"E:\Users\Shark\AppData\Local\QuarkCloudDriveUpdater",
+            )
+        ]
+        self.cfg.adopt_existing_on_start = True
+        self.cfg.scope_paths = [r"D:\Program Files", r"E:\Users\Shark\AppData\Local"]
+        visible: set[int] = set()
+        engine = Engine(self.cfg, self.store, window_provider=lambda: visible)
+        updater = make(
+            2001,
+            9999,
+            "updater.exe",
+            r"E:\Users\Shark\AppData\Local\QuarkCloudDriveUpdater\QuarkCloudDriveUpdater\1.0.0.11\updater.exe",
+            100.0,
+        )
+        visible.add(2001)
+        with mock.patch(
+            "chanshiguan.engine.iter_processes", return_value=[CMD, updater]
+        ):
+            engine.scan_once(now=100.0)
+        self.assertEqual([g["root_pid"] for g in engine.snapshot_state()], [2001])
+
+        main = make(
+            2000,
+            500,
+            "quark_cloud_drive.exe",
+            r"D:\Program Files\QuarkCloudDrive\quark_cloud_drive.exe",
+            100.5,
+        )
+        visible.add(2000)
+        with mock.patch(
+            "chanshiguan.engine.iter_processes", return_value=[CMD, main, updater]
+        ):
+            engine.scan_once(now=101.0)
+        state = [g for g in engine.snapshot_state() if g["status"] != "closed"]
+        self.assertEqual([g["root_pid"] for g in state], [2000])
+        member = {m["pid"]: m for m in state[0]["members"]}[2001]
+        self.assertEqual(member["basis"], "rule")
+        self.assertTrue(member["rule_id"])
+
+        with mock.patch(
+            "chanshiguan.engine.iter_processes", return_value=[CMD, updater]
+        ):
+            engine.scan_once(now=102.0)
+        with mock.patch(
+            "chanshiguan.engine.terminate_process", return_value="terminated"
+        ) as term:
+            with mock.patch(
+                "chanshiguan.engine.iter_processes", return_value=[CMD, updater]
+            ):
+                engine.scan_once(now=104.0)
+        self.assertEqual(term.call_args.args[0], 2001)
+
     def test_tree_member_with_visible_window_is_still_cleaned(self):
         """父子依据的成员是本应用的附属进程，带窗口也要随主进程清理。
 

@@ -168,6 +168,9 @@ class AppChildren:
     app: str = ""
     children: list[str] = field(default_factory=list)
     dir: str = ""
+    #: 子进程所在目录。像夸克这类更新器装在 AppData\...Updater 下，
+    #: 与主程序不在同一个安装根，必须单独指定，否则会被"同根"判定挡掉。
+    child_dir: str = ""
     enabled: bool = True
     note: str = ""
 
@@ -182,6 +185,7 @@ class AppChildren:
                 str(x).strip() for x in raw_children if str(x).strip()
             ],
             dir=str(data.get("dir") or ""),
+            child_dir=str(data.get("child_dir") or ""),
             enabled=bool(data.get("enabled", True)),
             note=str(data.get("note") or ""),
         )
@@ -475,6 +479,7 @@ class Config:
             if not spec.enabled or not spec.app or not spec.children:
                 continue
             main_path = _directory_pattern(spec.dir)
+            child_path = _directory_pattern(spec.child_dir) or main_path
             for child in spec.children:
                 rules.append(
                     ManualRule(
@@ -482,7 +487,7 @@ class Config:
                         main_name=spec.app,
                         main_path=main_path,
                         target_name=child,
-                        target_path=main_path,
+                        target_path=child_path,
                         enabled=True,
                         note=spec.note or f"{spec.app} 的子进程",
                     )

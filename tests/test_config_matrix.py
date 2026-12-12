@@ -11,7 +11,8 @@ import unittest
 from types import SimpleNamespace
 from unittest import mock
 
-from chanshiguan.config import Config, ResourceRule
+from chanshiguan.config import AppChildren, Config, ResourceRule
+from chanshiguan import ownership
 from chanshiguan.resources import ResourceManager, _State
 
 
@@ -200,6 +201,65 @@ class ConfigMatrixTests(unittest.TestCase):
         self.assertGreater(minimum, 0)
         self.assertLess(minimum, maximum)
         self.assertEqual(maximum, 1024 * 1024)
+
+
+    # ---------------- 关联退出：子进程在别的目录 ----------------
+    def test_quark_updater_in_separate_directory_is_bound(self) -> None:
+        """夸克更新器装在 AppData\\...Updater，不在主程序目录，仍要能被关联。"""
+        cfg = Config.default()
+        cfg.app_children = [
+            AppChildren(
+                app="quark_cloud_drive.exe",
+                children=["updater.exe"],
+                dir=r"D:\Program Files\QuarkCloudDrive",
+                child_dir=r"E:\Users\Shark\AppData\Local\QuarkCloudDriveUpdater",
+            )
+        ]
+        rules = cfg.effective_rules()
+        self.assertEqual(len(rules), 1)
+        rule_obj = rules[0]
+        self.assertIn("QuarkCloudDriveUpdater", rule_obj.target_path)
+
+        main = SimpleNamespace(
+            name="quark_cloud_drive.exe",
+            effective_path=r"D:\Program Files\QuarkCloudDrive\quark_cloud_drive.exe",
+            exe=r"D:\Program Files\QuarkCloudDrive\quark_cloud_drive.exe",
+        )
+        self.assertTrue(
+            ownership.rule_matches_main(rule_obj, main.name, main.effective_path)
+        )
+
+        updater = SimpleNamespace(
+            name="updater.exe",
+            effective_path=r"E:\Users\Shark\AppData\Local\QuarkCloudDriveUpdater\QuarkCloudDriveUpdater\1.0.0.11\updater.exe",
+            exe=r"E:\Users\Shark\AppData\Local\QuarkCloudDriveUpdater\QuarkCloudDriveUpdater\1.0.0.11\updater.exe",
+        )
+        self.assertTrue(
+            ownership.rule_matches_target(rule_obj, updater, main.effective_path)
+        )
+
+        other = SimpleNamespace(
+            name="updater.exe",
+            effective_path=r"D:\Program Files\QuarkCloudDrive\updater.exe",
+            exe=r"D:\Program Files\QuarkCloudDrive\updater.exe",
+        )
+        self.assertFalse(ownership.rule_matches_target(rule_obj, other, main.effective_path))
+
+    def test_child_dir_defaults_to_main_dir_when_absent(self) -> None:
+        """旧配置不带 child_dir 时行为不变：目标路径仍锚在主目录。"""
+        cfg = Config.default()
+        cfg.app_children = [
+            AppChildren(
+                app="hexin.exe",
+                children=["hexinhelper.exe"],
+                dir=r"D:\Program Files\同花顺软件",
+            )
+        ]
+        rule_obj = cfg.effective_rules()[0]
+        self.assertEqual(
+            rule_obj.target_path,
+            r"D:\Program Files\同花顺软件\*",
+        )
 
 
 if __name__ == "__main__":
