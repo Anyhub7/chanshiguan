@@ -16,9 +16,10 @@ from typing import Any
 
 import psutil
 
-from . import ownership, services
+from . import family, ownership, services
 from .config import Config
 from .models import (
+    BASIS_FAMILY,
     BASIS_ROOT,
     GROUP_ACTIVE,
     GROUP_CLOSED,
@@ -192,6 +193,7 @@ class Engine:
             self._service_child_pids = self._service_child_pids_of(snapshot)
             self._collect_members(snapshot, now, visible)
             self._absorb_rule_roots(snapshot, now)
+            self._absorb_family_roots(snapshot, now, visible)
             self._capture_companion_services(snapshot, now, self._service_child_pids)
             self._run_due_cleanup(snapshot, now, visible)
             if self.resources is not None:
@@ -441,11 +443,13 @@ class Engine:
                 # 组一旦新增或关闭会推进 epoch，届时全体重算。
                 pass
             else:
-                if self._try_join_by_tree(info, snapshot, now):
-                    continue
-                if self._try_join_by_dir(info, now):
+                if self._try_join_by_tree(info, snapshot, now, visible):
                     continue
                 if self._try_join_by_rule(info, now):
+                    continue
+                if self._try_join_by_family(info, snapshot, now, visible):
+                    continue
+                if self._try_join_by_dir(info, now):
                     continue
                 self._evaluated[info.pid] = (info.create_time, self._group_epoch)
 
@@ -557,16 +561,19 @@ class Engine:
         parent: Group,
         rule_id: str,
         now: float,
+        basis: str = "rule",
+        evidence: str = "",
     ) -> None:
         moved = 0
         for member in list(group.members.values()):
             if member.pid == parent.root_pid:
                 continue
             if group.root_pid == member.pid:
-                member.basis = "rule"
+                member.basis = basis
                 member.rule_id = rule_id
             elif member.basis != "service":
-                member.basis = "rule"
+                member.basis = basis
+                member.rule_id = rule_id if basis == "rule" else ""
             parent.members[member.pid] = member
             self.pid_index[member.pid] = parent.gid
             if self.resources is not None:
@@ -583,12 +590,86 @@ class Engine:
             pid=group.root_pid,
             name=group.root_name,
             path=group.root_exe,
-            basis="rule",
+            basis=basis,
             result="absorbed",
-            detail=f"由 gid={group.gid} 并回主程序组，带入 {moved} 个进程，rule={rule_id}",
+            detail=(
+                f"由 gid={group.gid} 并回主程序组，带入 {moved} 个进程"
+                + (f"，rule={rule_id}" if rule_id else "")
+                + (f"，依据 {evidence}" if evidence else "")
+            ),
         )
 
-    # ------------------------------------------------------- 子应用独立成组
+    def _absorb_family_roots(
+        self,
+        snapshot: dict[int, ProcessInfo],
+        now: float,
+        visible: set[int] | None = None,
+    ) -> None:
+        """把"辅助模块先启动、先自成组"的旧组合并回后启动的主程序组。
+
+        与规则版互补：规则版按用户名单合并；这里按产品家族证据合并，但只对
+        明显属于辅助模块的旧根生效（无窗口 / 名字带 helper/updater 等 / 有规则）。
+        两个都带窗口的同产品独立应用（如 Word 和 Excel）绝不互相吞并。
+        """
+        if not self.cfg.family_auto_bind:
+            return
+        active = [g for g in self.groups.values() if g.status == GROUP_ACTIVE]
+        if len(active) < 2:
+            return
+        for group in list(active):
+            if group.status != GROUP_ACTIVE:
+                continue
+            helper_info = snapshot.get(group.root_pid)
+            if helper_info is None or abs(helper_info.create_time - group.create_time) > 1.0:
+                continue
+            if not family.absorbable_helper(group, snapshot, visible):
+                continue
+            candidate: tuple[float, Group, family.FamilyMatch] | None = None
+            ties = 0
+            for other in active:
+                if other.gid == group.gid or other.status != GROUP_ACTIVE:
+                    continue
+                if other.create_time <= group.create_time:
+                    continue
+                if family.same_instance(helper_info, other):
+                    continue
+                if family.looks_like_helper(other.root_name):
+                    continue
+                same_root = ownership.same_install_root(
+                    helper_info.effective_path or helper_info.exe, other.root_exe
+                )
+                match = family.match(
+                    helper_info,
+                    other,
+                    snapshot,
+                    ancestor=False,
+                    same_root=same_root,
+                )
+                if not match.strong or not match.identity_strong:
+                    continue
+                if candidate is None or other.create_time < candidate[0]:
+                    candidate = (other.create_time, other, match)
+                    ties = 1
+                elif abs(other.create_time - candidate[0]) <= 1.0:
+                    ties += 1
+            if candidate is None or ties > 1:
+                continue
+            _key, parent, match = candidate
+            self.log(
+                "family_absorbed",
+                gid=parent.gid,
+                pid=group.root_pid,
+                name=group.root_name,
+                path=group.root_exe,
+                basis="family",
+                result="absorbed",
+                detail=f"辅助模块先成组，按 {match.evidence} 并回 {parent.root_name}",
+            )
+            self._merge_group_into(
+                group, parent, "", now, basis=BASIS_FAMILY, evidence=match.evidence
+            )
+            break
+
 
     def _should_promote(
         self,
@@ -612,6 +693,21 @@ class Engine:
         # 命中的进程一律留在主程序组里，不升组（否则主程序退出时它就被漏掉了）。
         if self._claimed_as_child(info, group):
             return False
+        if self.cfg.family_auto_bind:
+            same_root = ownership.same_install_root(
+                info.effective_path or info.exe, group.root_exe
+            )
+            if family.looks_like_helper(info.name) and family.match(
+                info,
+                group,
+                snapshot,
+                ancestor=True,
+                same_root=same_root,
+            ).strong:
+                # 同一产品家族的插件宿主/辅助窗口（如微信小程序宿主、夸克桌面
+                # 小组件）仍留在主程序组里：主程序退出时才能一起收走。
+                # Word/Excel 这类独立主程序即使同目录、同产品，也照常升组。
+                return False
         parent = snapshot.get(info.ppid)
         if parent is None:
             return False
@@ -685,6 +781,7 @@ class Engine:
         info: ProcessInfo,
         snapshot: dict[int, ProcessInfo],
         now: float,
+        visible: set[int] | None = None,
     ) -> bool:
         parent = snapshot.get(info.ppid)
         if parent is None or parent.pid in (0, 4):
@@ -697,6 +794,51 @@ class Engine:
         group = self.groups.get(parent_gid)
         if group is None or group.status == GROUP_CLOSED:
             return False
+        # 带窗口的异名子进程可能在父进程里"另开了一个独立应用"（文件管理器
+        # 启动迅雷、终端启动浏览器）。先看是否属于同一强家族，否则划清边界。
+        if self.cfg.family_auto_bind:
+            claimed = self._claimed_as_child(info, group)
+            root_path = group.root_exe
+            same_root = ownership.same_install_root(
+                info.effective_path or info.exe, root_path
+            )
+            match = family.match(
+                info,
+                group,
+                snapshot,
+                ancestor=True,
+                same_root=same_root,
+            )
+            if family.tree_boundary(
+                info,
+                group,
+                snapshot,
+                visible,
+                claimed_by_rule=claimed,
+                family_match=match,
+            ):
+                if family.is_shell_host(info) or family.has_shell_ancestor(
+                    snapshot, info.ppid, group.root_pid
+                ):
+                    detail = (
+                        f"父进程属于 {group.root_name}，但它是终端/脚本宿主"
+                        "或由终端启动，按独立任务处理"
+                    )
+                else:
+                    detail = (
+                        f"父进程属于 {group.root_name}，但它有自己的窗口且不属于"
+                        f"同一产品家族（{match.evidence}），按独立应用处理"
+                    )
+                self.log(
+                    "family_boundary",
+                    pid=info.pid,
+                    name=info.name,
+                    path=info.effective_path or info.exe,
+                    basis="tree",
+                    result="independent",
+                    detail=detail,
+                )
+                return False
         self._join(group, info, "tree", now)
         return True
 
@@ -768,6 +910,80 @@ class Engine:
                 self._join(group, info, "rule", now, rule_id=rule.id)
                 return True
         return False
+
+    def _try_join_by_family(
+        self,
+        info: ProcessInfo,
+        snapshot: dict[int, ProcessInfo],
+        now: float,
+        visible: set[int] | None = None,
+    ) -> bool:
+        """父链断了以后，靠产品身份/安装根把后台辅助进程认回主程序。
+
+        只接管"没有自己窗口"的后台进程：更新器、守护模块、插件后台。带窗口
+        的异名进程一律按独立应用处理，避免把用户另开的一个程序算成残留。
+        """
+        if not self.cfg.family_auto_bind:
+            return False
+        if visible is not None and info.pid in visible:
+            return False
+        best: tuple[float, Group, family.FamilyMatch] | None = None
+        ties = 0
+        for group in self.groups.values():
+            if group.status == GROUP_CLOSED or group.root_pid == info.pid:
+                continue
+            if group.status == GROUP_PENDING and not self.cfg.bind_rules_after_main_exit:
+                continue
+            if family.same_instance(info, group):
+                continue
+            if abs(info.create_time - group.create_time) > max(
+                1.0, float(self.cfg.family_bind_window_seconds)
+            ):
+                continue
+            same_root = ownership.same_install_root(
+                info.effective_path or info.exe, group.root_exe
+            )
+            match = family.match(
+                info,
+                group,
+                snapshot,
+                ancestor=False,
+                same_root=same_root,
+            )
+            if not match.strong or not match.identity_strong:
+                continue
+            key = group.create_time
+            if best is None or key > best[0]:
+                best = (key, group, match)
+                ties = 1
+            elif abs(key - best[0]) <= 1.0:
+                ties += 1
+        if best is None:
+            return False
+        if ties > 1:
+            self.log(
+                "family_ambiguous",
+                pid=info.pid,
+                name=info.name,
+                path=info.effective_path or info.exe,
+                basis="family",
+                result="ambiguous",
+                detail="同时符合多个应用家族，放弃自动归并",
+            )
+            return False
+        _key, group, match = best
+        self.log(
+            "family_joined",
+            gid=group.gid,
+            pid=info.pid,
+            name=info.name,
+            path=info.effective_path or info.exe,
+            basis="family",
+            result="joined",
+            detail=f"依据 {match.evidence}",
+        )
+        self._join(group, info, BASIS_FAMILY, now)
+        return True
 
     def _known_before(self, info: ProcessInfo) -> bool:
         previous = self.known.get(info.pid)

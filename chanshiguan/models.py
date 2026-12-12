@@ -10,6 +10,7 @@ BASIS_ROOT = "root"  # 组根（主进程自身）
 BASIS_TREE = "tree"  # 父子进程树
 BASIS_DIR = "dir"  # 可执行文件目录同源
 BASIS_RULE = "rule"  # 手动关联规则
+BASIS_FAMILY = "family"  # 产品身份/启动谱系推导出的同家族
 
 # 进程组状态
 GROUP_ACTIVE = "active"

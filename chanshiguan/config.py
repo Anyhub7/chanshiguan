@@ -321,6 +321,12 @@ class Config:
     # --- 归属判定 ---
     enable_directory_same_origin: bool = True
     directory_origin_max_depth: int = 3
+    # 启动家族自动归集：靠 ProductName/CompanyName、安装根、启动谱系和命名令牌
+    # 自动识别辅助模块、更新器、插件宿主，不再为每个软件补一条规则。
+    family_auto_bind: bool = True
+    # 没有父链可依时，只在这个时间窗内接受家族归并（防止把很久以前启动的
+    # 同产品独立实例重新绑到当前应用上）。
+    family_bind_window_seconds: float = 120.0
     launcher_whitelist: list[str] = field(default_factory=lambda: list(DEFAULT_LAUNCHERS))
     # 日常维护用这个：{"app": "hexin.exe", "children": ["hexinhelper.exe"]}
     app_children: list[AppChildren] = field(default_factory=list)

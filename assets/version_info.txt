@@ -16,12 +16,12 @@ VSVersionInfo(
         '080404b0',
         [StringStruct('CompanyName', '铲屎官工作室'),
          StringStruct('FileDescription', '铲屎官 - 进程监护与残留清理工具'),
-         StringStruct('FileVersion', '1.9.20.0'),
+         StringStruct('FileVersion', '1.9.22.0'),
          StringStruct('InternalName', 'chanshiguan'),
          StringStruct('LegalCopyright', 'Copyright (C) 2026 铲屎官工作室'),
          StringStruct('OriginalFilename', '铲屎官.exe'),
          StringStruct('ProductName', '铲屎官'),
-         StringStruct('ProductVersion', '1.9.20.0')])
+         StringStruct('ProductVersion', '1.9.22.0')])
     ]),
     VarFileInfo([VarStruct('Translation', [2052, 1200])])
   ]

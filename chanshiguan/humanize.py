@@ -32,7 +32,13 @@ SKIP_REASONS = {
     "has_window": "有可见窗口，你可能正在使用",
 }
 
-BASIS = {"root": "主进程", "tree": "父子进程", "dir": "同目录", "rule": "手动规则"}
+BASIS = {
+    "root": "主进程",
+    "tree": "父子进程",
+    "dir": "同目录",
+    "rule": "手动规则",
+    "family": "启动家族",
+}
 
 SKIP_NOTES = {
     "self": "本体自身",
@@ -122,6 +128,29 @@ class LogTranslator:
         if kind == "group_closed":
             who = f"「{app or name}」" if (app or name) else "应用"
             return f"{who}清理完成，进程组已归档", "good"
+
+        if kind == "group_subapp":
+            if gid is not None:
+                self._groups[int(gid)] = name
+            return f"「{name}」独立成组（它有自己的窗口）", "info"
+
+        if kind == "family_boundary":
+            return (
+                f"「{name}」是父应用另开的独立程序，不按残留处理"
+                + (f"（{detail}）" if detail else ""),
+                "muted",
+            )
+
+        if kind == "family_joined":
+            who = f"「{app}」" if app else "当前应用"
+            return f"{who}按产品家族认领「{name}」" + (f" · {detail}" if detail else ""), "good"
+
+        if kind == "family_absorbed":
+            who = f"「{app}」" if app else "主程序"
+            return f"「{name}」辅助组已并回{who}" + (f" · {detail}" if detail else ""), "info"
+
+        if kind == "family_ambiguous":
+            return f"「{name}」同时像多个应用的家族，先不自动归并", "warn"
 
         if kind == "process_skipped":
             reason = SKIP_NOTES.get(result, result or "不监护")

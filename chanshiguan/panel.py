@@ -44,6 +44,7 @@ BASIS_LABELS = {
     "tree": "进程树",
     "dir": "目录同源",
     "rule": "手动规则",
+    "family": "启动家族",
 }
 
 

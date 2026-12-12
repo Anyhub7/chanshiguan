@@ -2903,6 +2903,8 @@ class Dashboard:
             ("监护对象", "仅带界面窗口的应用" if self.cfg.only_interactive_apps else "启动后的全部新进程"),
             ("启动时接管已有进程", "是" if self.cfg.adopt_existing_on_start else "否"),
             ("目录同源判定", f"开启，最多 {self.cfg.directory_origin_max_depth} 层子目录" if self.cfg.enable_directory_same_origin else "关闭"),
+            ("启动家族归集", ("开启" if getattr(self.cfg, "family_auto_bind", True) else "关闭")
+             + "（按产品身份、安装根和启动链自动认领辅助模块）"),
             ("清理延迟", f"{self.cfg.cleanup_delay_seconds:.1f} 秒"),
             ("优雅关闭等待", f"{self.cfg.graceful_timeout_ms} 毫秒"),
             ("扫描间隔", f"{self.cfg.scan_interval_ms} 毫秒"),
