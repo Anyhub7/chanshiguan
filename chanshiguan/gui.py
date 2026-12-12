@@ -504,6 +504,38 @@ class Dashboard:
 
     # ---------------------------------------------------------------- 今日看盘
 
+    def _ui_set(self, widget: Any, **options: Any) -> bool:
+        """只在值真的变化时 configure，避免每秒把所有控件重画一遍。"""
+        changed = False
+        for key, value in options.items():
+            try:
+                if str(widget.cget(key)) == str(value):
+                    continue
+                widget.configure(**{key: value})
+                changed = True
+            except Exception:
+                continue
+        return changed
+
+    def _note_ui_error(self, where: str, exc: Exception) -> None:
+        """刷新异常写进 ui_errors.log，同一位置 60 秒只记一次，别把日志刷爆。"""
+        now = time.time()
+        if now - getattr(self, "_ui_error_at", 0.0) < 60.0:
+            return
+        self._ui_error_at = now
+        try:
+            import traceback
+
+            path = os.path.join(self.data_dir, "ui_errors.log")
+            with open(path, "a", encoding="utf-8") as fh:
+                fh.write(
+                    f"{time.strftime('%Y-%m-%d %H:%M:%S')} {where}: {exc}\n"
+                    + traceback.format_exc()
+                    + "\n"
+                )
+        except Exception:
+            pass
+
     def _build_dashboard_page(self, page: tk.Frame) -> None:
         """启动默认页：先回答"它在替我做啥"，再让用户决定要不要管更多。
 
@@ -780,9 +812,25 @@ class Dashboard:
     def _on_dash_resize(self, event: Any) -> None:
         canvas = self.dash_canvas
         canvas.itemconfigure(self.dash_window, width=max(1, event.width - 10))
-        self._layout_dashboard(event.width, event.height)
+        # 拖动窗口时 Configure 是逐像素来的：先只更新宽度，布局合并到 50ms 后做一次，
+        # 避免每像素都重排 KPI/卡片，拖起来一顿一顿。
+        self._dash_resize_pending = (event.width, event.height)
+        job = getattr(self, "_dash_resize_job", None)
+        if job is not None:
+            try:
+                self.root.after_cancel(job)
+            except tk.TclError:
+                pass
+        self._dash_resize_job = self.root.after(50, self._apply_dash_resize)
+
+    def _apply_dash_resize(self) -> None:
+        self._dash_resize_job = None
+        width, height = getattr(self, "_dash_resize_pending", (0, 0))
+        if width <= 1:
+            return
+        self._layout_dashboard(width, height)
         self.dash_body.update_idletasks()
-        canvas.configure(scrollregion=canvas.bbox("all"))
+        self.dash_canvas.configure(scrollregion=self.dash_canvas.bbox("all"))
         self._toggle_dash_vbar()
 
     def _layout_dashboard(self, width: int, height: int) -> None:
@@ -878,7 +926,9 @@ class Dashboard:
         self._dash_compact = compact
         self._dash_visible_rows = tl_rows
         self._draw_dash_mem_bar()
-        self._refresh_dashboard()
+        # 只重排布局，不在这里重算业务数据：拖动窗口每一像素都触发 Configure，
+        # 以前每次 resize 都跑一遍 _refresh_dashboard，越拖越卡，数据还会闪。
+        # 数据由 _tick 每秒统一刷新。
 
     def _draw_dash_mem_bar(self) -> None:
         bar = getattr(self, "dash_mem_bar", None)
@@ -888,13 +938,16 @@ class Dashboard:
         height = bar.winfo_height()
         if width <= 4:
             return
-        bar.delete("all")
         total = max(1.0, float(getattr(self, "_mem_total_mb", 1024.0)))
         used = float(getattr(self, "_mem_used_mb", 0.0))
         standby = float(getattr(self, "_mem_standby_mb", 0.0))
         used_ratio = min(1.0, max(0.0, used / total))
         standby_ratio = min(1.0 - used_ratio, max(0.0, standby / total))
-        r = 4
+        signature = (width, height, round(used_ratio, 4), round(standby_ratio, 4))
+        if getattr(bar, "_last_signature", None) == signature:
+            return
+        bar._last_signature = signature
+        bar.delete("all")
         bar.create_rectangle(0, 0, width, height, fill="#2f3a48", outline="")
         x_used = int(width * used_ratio)
         if x_used > 0:
@@ -902,6 +955,22 @@ class Dashboard:
         if standby_ratio > 0:
             x_st = min(width, x_used + int(width * standby_ratio))
             bar.create_rectangle(x_used, 0, x_st, height, fill=WARN, outline="")
+
+    def _refresh_dashboard_resource_data(self) -> None:
+        """看盘页只取资源快照，不渲染整张表。
+
+        以前看盘页复用「进程与资源」页的 _res_rows，但那份数据只有切到资源页
+        才会更新；停在看盘页时受控清单/告警一直是上次的快照，和任务管理器对不上。
+        """
+        manager = getattr(self.engine, "resources", None) if self.engine else None
+        state: dict[str, Any] = {}
+        if manager is not None:
+            try:
+                state = manager.snapshot()
+            except Exception:
+                state = {}
+        self._res_state = state
+        self._dash_res_rows = list(state.get("rows") or [])
 
     def _refresh_dashboard(self) -> None:
         if not hasattr(self, "dash_kpi"):
@@ -914,9 +983,10 @@ class Dashboard:
                 members = sum(len(g.get("members") or []) for g in self._groups_state)
         except Exception:
             apps = members = 0
-        self.dash_kpi[0]["num"].configure(text=str(apps))
-        self.dash_kpi[0]["unit"].configure(text=f"个应用 · {members} 个进程")
-        self.dash_kpi[0]["note"].configure(
+        self._ui_set(self.dash_kpi[0]["num"], text=str(apps))
+        self._ui_set(self.dash_kpi[0]["unit"], text=f"个应用 · {members} 个进程")
+        self._ui_set(
+            self.dash_kpi[0]["note"],
             text=(
                 "、".join(
                     (g.get("root_name") or "").rsplit(".exe", 1)[0]
@@ -924,37 +994,39 @@ class Dashboard:
                     if g.get("root_name")
                 )
 
-            ) or "还没有应用进入监护"
+            ) or "还没有应用进入监护",
         )
-        self.dash_kpi[1]["num"].configure(text=str(self._cleaned))
-        self.dash_kpi[1]["unit"].configure(text="个进程")
-        self.dash_kpi[1]["note"].configure(text="关掉主程序后顺手收走的辅助进程")
+        self._ui_set(self.dash_kpi[1]["num"], text=str(self._cleaned))
+        self._ui_set(self.dash_kpi[1]["unit"], text="个进程")
+        self._ui_set(self.dash_kpi[1]["note"], text="关掉主程序后顺手收走的辅助进程")
 
         reclaimed = float(getattr(self, "_reclaimed_mb", 0.0))
         if reclaimed >= 1024:
-            self.dash_kpi[2]["num"].configure(text=f"{reclaimed / 1024:.1f}")
-            self.dash_kpi[2]["unit"].configure(text="GB")
+            self._ui_set(self.dash_kpi[2]["num"], text=f"{reclaimed / 1024:.1f}")
+            self._ui_set(self.dash_kpi[2]["unit"], text="GB")
         else:
-            self.dash_kpi[2]["num"].configure(text=f"{reclaimed:.0f}")
-            self.dash_kpi[2]["unit"].configure(text="MB")
-        self.dash_kpi[2]["note"].configure(
-            text="工作集回收 + 待机缓存" if reclaimed else "点「腾内存」试一下"
+            self._ui_set(self.dash_kpi[2]["num"], text=f"{reclaimed:.0f}")
+            self._ui_set(self.dash_kpi[2]["unit"], text="MB")
+        self._ui_set(
+            self.dash_kpi[2]["note"],
+            text="工作集回收 + 待机缓存" if reclaimed else "点「腾内存」试一下",
         )
 
         rules_on = sum(1 for r in self.cfg.resource_rules if r.enabled)
         warnings = int(self._res_state.get("warnings") or 0)
-        self.dash_kpi[3]["num"].configure(text=str(rules_on))
+        self._ui_set(self.dash_kpi[3]["num"], text=str(rules_on))
         if rules_on == 0:
-            self.dash_kpi[3]["unit"].configure(text="条")
+            self._ui_set(self.dash_kpi[3]["unit"], text="条")
         elif warnings:
-            self.dash_kpi[3]["unit"].configure(text=f"条 · {warnings} 条超阈值")
+            self._ui_set(self.dash_kpi[3]["unit"], text=f"条 · {warnings} 条超阈值")
         else:
-            self.dash_kpi[3]["unit"].configure(text="条 · 全部生效")
-        self.dash_kpi[3]["note"].configure(
+            self._ui_set(self.dash_kpi[3]["unit"], text="条 · 全部生效")
+        self._ui_set(
+            self.dash_kpi[3]["note"],
             text=(
                 f"{self.cfg.resource_rules[0].app}"
                 + (f" 等 {rules_on} 条" if rules_on > 1 else "")
-            ) if rules_on else "还没建规则"
+            ) if rules_on else "还没建规则",
         )
 
         # 内存水位
@@ -969,22 +1041,24 @@ class Dashboard:
             total_mb, avail_mb, used_mb = 0.0, 0.0, 0.0
         standby_mb = float(getattr(self, "_mem_standby_mb", 0.0))
         self._mem_total_mb, self._mem_used_mb, self._mem_avail_mb = total_mb, used_mb, avail_mb
-        self.dash_mem_big.configure(text=f"{avail_mb / 1024:.1f}")
-        self.dash_mem_total.configure(text=f"{total_mb / 1024:.1f} GB 总量")
+        self._ui_set(self.dash_mem_big, text=f"{avail_mb / 1024:.1f}")
+        self._ui_set(self.dash_mem_total, text=f"{total_mb / 1024:.1f} GB 总量")
         pct = int(avail_mb / total_mb * 100) if total_mb else 0
-        self.dash_mem_detail.configure(
-            text=f"已用 {used_mb / 1024:.1f} GB（{100 - pct}%）" + (f"\n待机缓存 {standby_mb:.0f} MB 可腾" if standby_mb else "")
+        self._ui_set(
+            self.dash_mem_detail,
+            text=f"已用 {used_mb / 1024:.1f} GB（{100 - pct}%）" + (f"\n待机缓存 {standby_mb:.0f} MB 可腾" if standby_mb else ""),
         )
         if len(self.dash_legend_labels) >= 2:
-            self.dash_legend_labels[0].configure(text=f"已用 {used_mb / 1024:.1f}GB")
-            self.dash_legend_labels[1].configure(text=f"可用 {avail_mb / 1024:.1f}GB")
+            self._ui_set(self.dash_legend_labels[0], text=f"已用 {used_mb / 1024:.1f}GB")
+            self._ui_set(self.dash_legend_labels[1], text=f"可用 {avail_mb / 1024:.1f}GB")
         reclaim = float(getattr(self, "_reclaimed_mb", 0.0))
         head_line = (
             f"本次运行已腾出 {reclaim:.0f} MB" if reclaim
             else "本次运行还没腾过；内存紧张时点下面「腾内存」"
         )
-        self.dash_mem_extra.configure(
-            text=head_line + "\n点「进程与资源」按占用排序，把大内存户逐个限住"
+        self._ui_set(
+            self.dash_mem_extra,
+            text=head_line + "\n点「进程与资源」按占用排序，把大内存户逐个限住",
         )
         self._draw_dash_mem_bar()
 
@@ -1015,36 +1089,44 @@ class Dashboard:
         for idx, row in enumerate(self.dash_tl_rows):
             if idx < len(recent):
                 ts, text, level = recent[idx]
-                row["frame"].pack(fill="x", padx=14, pady=3)
-                row["time"].configure(text=time.strftime("%H:%M", time.localtime(ts)))
-                row["dot"].configure(fg=LEVELS.get(level, MUTED))
+                if not row["frame"].winfo_manager():
+                    row["frame"].pack(fill="x", padx=14, pady=3)
+                self._ui_set(row["time"], text=time.strftime("%H:%M", time.localtime(ts)))
+                self._ui_set(row["dot"], fg=LEVELS.get(level, MUTED))
                 shown_text = text.replace("施加资源限制：", "限 ").replace(" · 后台优先", "")
                 shown_text = shown_text if len(shown_text) <= 30 else shown_text[:29] + "…"
-                row["text"].configure(text=shown_text)
+                self._ui_set(row["text"], text=shown_text)
             elif row["frame"].winfo_manager():
                 row["frame"].pack_forget()
-        self.dash_tl_hint.configure(
-            text="点条目可到工作日志看详情" if recent else "今天还没需要我出手，一切正常"
+        self._ui_set(
+            self.dash_tl_hint,
+            text="点条目可到工作日志看详情" if recent else "今天还没需要我出手，一切正常",
         )
 
         # 受控清单
         self._refresh_dash_controls()
 
         enabled = bool(self.cfg.resource_control_enabled)
-        self.dash_switch_label.configure(
+        self._ui_set(
+            self.dash_switch_label,
             text=f"资源管控 ● {'已开启' if enabled else '已关闭'}",
             fg=ACCENT if enabled else WARN,
         )
         paused = getattr(self, "paused", False)
         now = time.localtime()
-        self.dash_sub.configure(
+        self._ui_set(
+            self.dash_sub,
             text=f"{now.tm_mon}月{now.tm_mday}日 周{'一二三四五六日'[now.tm_wday]} · "
-            + ("已暂停监护" if paused else "监护中 · 每秒自动刷新")
+            + ("已暂停监护" if paused else "监护中 · 每秒自动刷新"),
         )
 
     def _refresh_dash_controls(self) -> None:
         """受控清单：只列真正设了内存上限的行，按"离上限多近"排序。"""
-        rows = [r for r in self._res_rows if r.get("rule_app") and not r.get("idle")]
+        rows = [
+            r
+            for r in getattr(self, "_dash_res_rows", self._res_rows)
+            if r.get("rule_app") and not r.get("idle")
+        ]
         rules = {r.app.lower(): r for r in self.cfg.resource_rules}
         ranked: list[tuple[float, dict[str, Any]]] = []
         for row in rows:
@@ -1061,27 +1143,32 @@ class Dashboard:
                 rule = rules.get(str(row.get("app") or "").lower())
                 cap = float(getattr(rule, "mem_mb", 0) or 0)
                 mem = float(row.get("mem_mb") or 0)
-                slot["frame"].pack(fill="x", padx=14, pady=5)
-                slot["name"].configure(text=str(row.get("app") or ""))
-                slot["count"].configure(text=str(row.get("count") or 1))
-                slot["value"].configure(
-                    text=f"{mem:.0f} / {cap:.0f} MB" if cap else describe_rule(rule)
+                if not slot["frame"].winfo_manager():
+                    slot["frame"].pack(fill="x", padx=14, pady=5)
+                self._ui_set(slot["name"], text=str(row.get("app") or ""))
+                self._ui_set(slot["count"], text=str(row.get("count") or 1))
+                self._ui_set(
+                    slot["value"],
+                    text=f"{mem:.0f} / {cap:.0f} MB" if cap else describe_rule(rule),
                 )
                 color = ERROR if ratio >= 0.95 else (WARN if ratio >= 0.8 else ACCENT)
                 self._draw_ratio_bar(slot["bar"], ratio, color)
                 warn = bool(row.get("warn"))
-                slot["state"].configure(
+                self._ui_set(
+                    slot["state"],
                     text="逼近上限" if ratio >= 0.9 else ("有告警" if warn else "已限住"),
                     bg="#2b1a1a" if ratio >= 0.9 else ACCENT_DIM,
                     fg=ERROR if ratio >= 0.9 else ACCENT,
                 )
             else:
-                slot["frame"].pack_forget()
+                if slot["frame"].winfo_manager():
+                    slot["frame"].pack_forget()
         extra = len(ranked) - visible
-        self.dash_ctrl_more.configure(
+        self._ui_set(
+            self.dash_ctrl_more,
             text=(f"其余 {extra} 个受控进程在「进程与资源」里查看" if extra > 0 else
                   ("全部受控进程都在这里" if ranked else "还没有受控进程：到「进程与资源」给程序设个上限")
-                 )
+                 ),
         )
 
     @staticmethod
@@ -1093,6 +1180,10 @@ class Dashboard:
         if width <= 4:
             return
         height = max(6, canvas.winfo_height())
+        signature = (width, height, round(min(1.0, max(0.0, ratio)), 4), color)
+        if getattr(canvas, "_last_ratio_signature", None) == signature:
+            return
+        canvas._last_ratio_signature = signature
         canvas.delete("all")
         canvas.create_rectangle(0, 0, width, height, fill="#232a35", outline="")
         filled = int(width * min(1.0, max(0.0, ratio)))
@@ -1385,8 +1476,8 @@ class Dashboard:
                 self.empty_hint.place(relx=0.5, rely=0.45, anchor="center")
 
         members = sum(len(g["members"]) for g in state)
-        self.stat_apps.configure(text=f"{self.engine.active_group_count()} 个应用")
-        self.stat_members.configure(text=f"{members} 个")
+        self._ui_set(self.stat_apps, text=f"{self.engine.active_group_count()} 个应用")
+        self._ui_set(self.stat_members, text=f"{members} 个")
 
     # ---------------------------------------------------------------- 资源页
 
@@ -1848,6 +1939,15 @@ class Dashboard:
         width = canvas.winfo_width()
         if height <= 1:
             return
+        # 布局只跟窗口尺寸有关；每秒数据刷新不重复算 reqheight/重排，
+        # 否则表格和整页会被反复测量、挤压，界面看着就“卡”。
+        signature = (height, width)
+        if (
+            getattr(self, "_res_layout_signature", None) == signature
+            and getattr(self, "_res_rows_shown", 0)
+        ):
+            return
+        self._res_layout_signature = signature
 
         kpi_frame = getattr(self, "res_kpi_frame", None)
         want_kpi = height >= 620
@@ -2162,12 +2262,15 @@ class Dashboard:
         if not hasattr(self, "res_tree"):
             return
         enabled = bool(self.cfg.resource_control_enabled)
-        self.res_pill.configure(
+        self._ui_set(
+            self.res_pill,
             text="● 已开启" if enabled else "● 已关闭",
             bg=ACCENT_DIM if enabled else "#2b2213",
             fg=ACCENT if enabled else WARN,
         )
-        self.res_sample_pill.configure(text=f"采样 {self.cfg.resource_sample_seconds:g}s")
+        self._ui_set(
+            self.res_sample_pill, text=f"采样 {self.cfg.resource_sample_seconds:g}s"
+        )
 
         state: dict[str, Any] = {}
         manager = getattr(self.engine, "resources", None) if self.engine else None
@@ -2297,6 +2400,7 @@ class Dashboard:
         rows.sort(key=lambda r: bool(r.get("idle")))
         # 今日看盘复用这一份快照：避免每秒再采一遍样
         self._res_rows = rows
+        self._dash_res_rows = rows
         self._res_state = state
         self._update_res_headings()
 
@@ -2333,8 +2437,10 @@ class Dashboard:
         if rebuild:
             self.res_tree.delete(*self.res_tree.get_children())
             self._res_row_by_iid = {}
+            rendered: dict[str, tuple[tuple, tuple]] = {}
         else:
             self._res_row_by_iid = getattr(self, "_res_row_by_iid", {})
+            rendered = getattr(self, "_res_rendered", {})
         for position, row in enumerate(shown):
             kind = row.get("kind")
             warn = bool(row.get("warn")) and not row.get("idle")
@@ -2393,23 +2499,30 @@ class Dashboard:
             if rebuild:
                 iid = self.res_tree.insert("", "end", tags=tags, values=values)
                 self._res_row_by_iid[iid] = row
+                rendered[iid] = (values, tags)
             else:
                 iid = self.res_tree.get_children()[position]
-                self.res_tree.item(iid, values=values, tags=tags)
+                # 值没变就不调用 item()，避免每秒把整张表重画一遍
+                if rendered.get(iid) != (values, tags):
+                    self.res_tree.item(iid, values=values, tags=tags)
+                    rendered[iid] = (values, tags)
                 self._res_row_by_iid[iid] = row
+        self._res_rendered = rendered
         self._res_keys = keys
         self._res_rows = shown
-        self.root.after_idle(self._toggle_res_tree_vbar)
+        if rebuild:
+            self.root.after_idle(self._toggle_res_tree_vbar)
         proc_total = sum(int(r.get("count") or 1) for r in rows if r.get("kind") == "proc")
         proc_rows = sum(1 for r in rows if r.get("kind") == "proc")
         groups_n = sum(1 for r in rows if r.get("kind") == "group" and not r.get("idle"))
         clusters_n = sum(1 for r in rows if r.get("kind") == "cluster")
         if getattr(self, "_res_compact_width", False):
-            self.res_count_label.configure(text=f"{len(shown)}/{len(rows)} 行")
+            self._ui_set(self.res_count_label, text=f"{len(shown)}/{len(rows)} 行")
         else:
-            self.res_count_label.configure(
+            self._ui_set(
+                self.res_count_label,
                 text=f"{len(shown)}/{len(rows)} 行 · 进程 {proc_total} 个（{proc_rows} 行）"
-                f" · 组 {groups_n} · 子簇 {clusters_n} · 点列头排序"
+                f" · 组 {groups_n} · 子簇 {clusters_n} · 点列头排序",
             )
         if selected:
             self._res_syncing = True
@@ -2429,30 +2542,36 @@ class Dashboard:
         rules_on = sum(1 for r in self.cfg.resource_rules if r.enabled)
         warnings = int(state.get("warnings") or 0)
         throttled = float(state.get("throttled") or 0.0)
-        self.res_kpi["controlled"][0].configure(
-            text=str(controlled), fg=TEXT if controlled else MUTED
+        self._ui_set(
+            self.res_kpi["controlled"][0],
+            text=str(controlled), fg=TEXT if controlled else MUTED,
         )
-        self.res_kpi["controlled"][1].configure(
-            text="正在按规则约束" if controlled else "暂无应用受控"
+        self._ui_set(
+            self.res_kpi["controlled"][1],
+            text="正在按规则约束" if controlled else "暂无应用受控",
         )
-        self.res_kpi["rules"][0].configure(text=f"{rules_on} / {rules_total}")
+        self._ui_set(self.res_kpi["rules"][0], text=f"{rules_on} / {rules_total}")
         if rules_total:
             names = "、".join(r.app for r in self.cfg.resource_rules[:2])
             extra = f" 等 {rules_total} 条" if rules_total > 2 else ""
-            self.res_kpi["rules"][1].configure(text=f"{names}{extra}")
+            self._ui_set(self.res_kpi["rules"][1], text=f"{names}{extra}")
         else:
-            self.res_kpi["rules"][1].configure(text="点下方新建规则")
-        self.res_kpi["warnings"][0].configure(
-            text=str(warnings), fg=WARN if warnings else TEXT
+            self._ui_set(self.res_kpi["rules"][1], text="点下方新建规则")
+        self._ui_set(
+            self.res_kpi["warnings"][0],
+            text=str(warnings), fg=WARN if warnings else TEXT,
         )
-        self.res_kpi["warnings"][1].configure(
-            text="有应用超过阈值" if warnings else "均在阈值内"
+        self._ui_set(
+            self.res_kpi["warnings"][1],
+            text="有应用超过阈值" if warnings else "均在阈值内",
         )
-        self.res_kpi["throttled"][0].configure(
-            text=fmt_duration(throttled), fg="#60a5fa" if throttled else TEXT
+        self._ui_set(
+            self.res_kpi["throttled"][0],
+            text=fmt_duration(throttled), fg="#60a5fa" if throttled else TEXT,
         )
-        self.res_kpi["throttled"][1].configure(
-            text="冻结累计时长" if throttled else "未开启冻结"
+        self._ui_set(
+            self.res_kpi["throttled"][1],
+            text="冻结累计时长" if throttled else "未开启冻结",
         )
 
     def _sort_resource(self, key: str) -> None:
@@ -2474,6 +2593,10 @@ class Dashboard:
         arrow = {"name": "target", "pid": "pid", "cpu": "cpu", "mem": "mem", "disk": "disk", "gpu": "gpu"}
         active = arrow.get(field, "")
         reverse = self._res_sort[1] if self._res_sort else False
+        signature = (active, reverse)
+        if getattr(self, "_res_heading_signature", None) == signature:
+            return
+        self._res_heading_signature = signature
         for key, text in self._res_headings.items():
             mark = ""
             if key == active:
@@ -3495,29 +3618,54 @@ class Dashboard:
     def _tick(self) -> None:
         if self._quitting:
             return
-        # 收在托盘时窗口不可见，界面刷新没有意义，跳过以免白耗 CPU 与内存
-        # 只刷当前可见的那一页：以前一秒内把三页（含隐藏页的表格/画布）全重建，
-        # 行数一多就肉眼可见地卡，切页时还会叠加重绘。
+        # 收在托盘/最小化时窗口不可见，界面刷新没有意义，跳过以免白耗 CPU。
+        # 用 state() 而不是 winfo_viewable()：后者在个别主题/自定义标题栏下
+        # 会误报 0，导致每秒刷新整条链路停摆，只有拖窗口触发 Configure 才恢复。
+        visible = False
+        try:
+            # Windows 下最大化时 state() 是 "zoomed"，不能只认 "normal"。
+            visible = self.root.state() in ("normal", "zoomed") and bool(
+                self.root.winfo_ismapped()
+            )
+        except Exception:
+            visible = False
         interval = 1000
-        if self.root.winfo_viewable():
+        if visible:
             started = time.perf_counter()
             page = getattr(self, "current_page", "")
-            self._refresh_groups()
+            # 每一步单独兜底：某一页的渲染异常不能把下一拍的定时器一起带走。
+            try:
+                self._refresh_groups()
+            except Exception as exc:
+                self._note_ui_error("refresh_groups", exc)
             if page == "resource":
-                self._refresh_resource_page()
-                self._layout_resource_body()
+                try:
+                    self._refresh_resource_page()
+                    self._layout_resource_body()
+                except Exception as exc:
+                    self._note_ui_error("refresh_resource", exc)
             elif page == "dash":
-                self._refresh_dashboard()
+                try:
+                    self._refresh_dashboard_resource_data()
+                    self._refresh_dashboard()
+                except Exception as exc:
+                    self._note_ui_error("refresh_dashboard", exc)
             cost = time.perf_counter() - started
             # 本轮超过 150ms：下一拍放慢，别让刷新排队把界面压死
             if cost > 0.30:
                 interval = 3000
             elif cost > 0.15:
                 interval = 2000
-        self._maybe_trim()
-        self._maybe_reclaim()
-        self._drain_reclaim()
-        self._after_ids["tick"] = self.root.after(interval, self._tick)
+        try:
+            self._maybe_trim()
+            self._maybe_reclaim()
+            self._drain_reclaim()
+        except Exception as exc:
+            self._note_ui_error("tick_housekeeping", exc)
+        # finally 语义：无论本轮刷新是否异常，都必须安排下一拍，
+        # 否则一次异常就会让整个「每秒刷新」永久停住。
+        if not self._quitting:
+            self._after_ids["tick"] = self.root.after(interval, self._tick)
 
     def _drain_reclaim(self) -> None:
         """在主线程收取后台腾内存结果（工作线程不碰任何 Tk 控件）。"""
