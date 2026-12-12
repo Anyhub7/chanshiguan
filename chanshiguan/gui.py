@@ -164,9 +164,16 @@ class Dashboard:
         self.tray = None
 
         self.root = tk.Tk()
+        # 先透明建窗：等所有页面、配色、布局都算完再显形。否则首次唤出会先
+        # 露出一帧"白底空壳"，看起来像界面没画出来。
+        try:
+            self.root.attributes("-alpha", 0.0)
+        except tk.TclError:
+            pass
         self.root.title("铲屎官 · 进程监护")
         self.root.configure(bg=BG)
-        self.root.geometry(self._center(1040, 700))
+        self._start_geometry = self._center(1040, 700)
+        self.root.geometry(self._start_geometry)
         self.root.minsize(680, 430)
         self._apply_icon()
         self._apply_ttk_style()
@@ -180,6 +187,9 @@ class Dashboard:
 
         if start_hidden and self.tray is not None:
             self.root.withdraw()
+        else:
+            # 首屏：布局计算完成后再显形，避免构建过程被用户看见
+            self.root.after_idle(self._reveal_window)
 
         self._after_ids: dict[str, str] = {}
         self._after_ids["drain"] = self.root.after(120, self._drain_events)
@@ -191,8 +201,11 @@ class Dashboard:
     def _center(self, width: int, height: int) -> str:
         screen_w = self.root.winfo_screenwidth()
         screen_h = self.root.winfo_screenheight()
+        # 高分屏/小屏上别把窗口开到屏幕外，也别小于可用布局的下限
+        width = max(680, min(width, screen_w - 80))
+        height = max(430, min(height, screen_h - 120))
         x = max(0, (screen_w - width) // 2)
-        y = max(0, (screen_h - height) // 3)
+        y = max(0, (screen_h - height) // 2)
         return f"{width}x{height}+{x}+{y}"
 
     def _apply_icon(self) -> None:
@@ -3374,18 +3387,36 @@ class Dashboard:
         self.root.withdraw()
         self._append_log("已收进系统托盘，继续在后台监护", "info")
 
+    def _reveal_window(self) -> None:
+        """把第一帧画完整再显示：先算布局、再显形、最后恢复不透明。"""
+        try:
+            # 透明建窗期间有的窗口管理器会把窗口压回 minsize，显形前再钉一次尺寸
+            self.root.geometry(self._start_geometry)
+            self.root.update_idletasks()
+            self.root.deiconify()
+            self._darken_titlebar()
+            self.root.update_idletasks()
+        except tk.TclError:
+            pass
+        try:
+            self.root.attributes("-alpha", 1.0)
+        except tk.TclError:
+            pass
+
     def show_window(self) -> None:
-        self.root.deiconify()
+        # 先把数据刷完再显示，别让"deiconify"之后的同步刷新卡住第一帧
+        try:
+            self._refresh_groups()
+            self._refresh_resource_page()
+            self._layout_resource_body()
+            self._refresh_dashboard()
+        except Exception:
+            pass
+        self._reveal_window()
         self.root.lift()
         try:
             self.root.focus_force()
         except tk.TclError:
-            pass
-        # 托盘期间暂停了刷新，恢复窗口时立即补一次，避免看到旧数据
-        try:
-            self._refresh_groups()
-            self._refresh_resource_page()
-        except Exception:
             pass
 
     # ---------------------------------------------------------------- 引擎
